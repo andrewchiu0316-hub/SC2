@@ -540,7 +540,9 @@ class Algorithm(BaseAlgorithm):
         keep = keep_values.view(1, -1, 1)
         return hidden[0] * keep, hidden[1] * keep
 
-    def sample_actions_batch(self, local_states, global_states, alive_masks, available_actions):
+    def sample_actions_batch(
+        self, local_states, global_states, alive_masks, available_actions, deterministic=False
+    ):
         observations = torch.as_tensor(local_states, dtype=torch.float32, device=self.device)
         states = torch.as_tensor(global_states, dtype=torch.float32, device=self.device)
         alive = torch.as_tensor(alive_masks, dtype=torch.float32, device=self.device)
@@ -585,13 +587,16 @@ class Algorithm(BaseAlgorithm):
             )
             self.parallel_worker_hidden = tuple(value.detach() for value in worker_hidden)
             logits = logits[0].masked_fill(~available, -1e10)
-            actions = torch.distributions.Categorical(logits=logits).sample()
+            actions = logits.argmax(dim=-1) if deterministic else torch.distributions.Categorical(logits=logits).sample()
         self._parallel_step_cache = {
             "obs": observations.detach().clone(), "state": states.detach().clone(),
             "goal": self.parallel_goals.detach().clone(), "actions": actions.detach().clone(),
             "alive": alive.detach().clone(), "available_actions": available.detach().clone(),
         }
         return actions.cpu().numpy()
+
+    def advance_evaluation_step(self):
+        self.parallel_goal_remaining -= 1
 
     def store_transition_batch(self, rewards, dones, next_global_states=None,
                                next_local_states=None, next_alive_masks=None):

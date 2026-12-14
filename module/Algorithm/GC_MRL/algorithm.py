@@ -55,10 +55,23 @@ class RunningMeanStd:
 class Algorithm(BaseAlgorithm):
     """Standalone SC2 adapter for the GC-MRL configuration in epymarl."""
 
+    CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.yaml")
+
+    def _make_workers(self):
+        return NonSharedWorkers(
+            self.n_agents,
+            self.obs_dim + self.goal_dim,
+            int(self.cfg["hidden_dim"]),
+            self.n_actions,
+            bool(self.cfg["use_rnn"]),
+        )
+
+    def _worker_forward(self, workers, obs, goals, hidden):
+        return workers(torch.cat([obs, goals], dim=-1), hidden)
+
     def __init__(self, action_num: int, **kwargs):
         super().__init__()
-        config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.yaml")
-        self.cfg = utils.load_config(config_path)
+        self.cfg = utils.load_config(self.CONFIG_PATH)
         self.args = SimpleNamespace(**self.cfg)
 
         self.n_actions = int(action_num)
@@ -72,13 +85,7 @@ class Algorithm(BaseAlgorithm):
         self.episode_limit = int(kwargs.get("episode_limit", 0))
         self.rollout_steps = int(kwargs.get("rollout_steps", 0))
 
-        self.workers = NonSharedWorkers(
-            self.n_agents,
-            self.obs_dim + self.goal_dim,
-            int(self.cfg["hidden_dim"]),
-            self.n_actions,
-            bool(self.cfg["use_rnn"]),
-        ).to(self.device)
+        self.workers = self._make_workers().to(self.device)
         self.manager = DeterministicManager(
             self.state_dim,
             self.n_agents,
@@ -199,8 +206,9 @@ class Algorithm(BaseAlgorithm):
                 self._goals[due] = manager_out["goal"]
                 self._raw_goals[due] = manager_out["raw_goal"]
 
-            worker_inputs = torch.cat([obs, self._goals], dim=-1)
-            logits, _, hidden = self.workers(worker_inputs, self._worker_hidden)
+            logits, _, hidden = self._worker_forward(
+                self.workers, obs, self._goals, self._worker_hidden
+            )
             logits = logits.masked_fill(~avail, -1e10)
             pi = torch.softmax(logits, dim=-1)
             actions = pi.argmax(dim=-1) if deterministic else torch.distributions.Categorical(probs=pi).sample()
@@ -271,8 +279,9 @@ class Algorithm(BaseAlgorithm):
         hidden = workers.initial_hidden(batch_size, self.device)
         pis, values = [], []
         for time_id in range(time_steps):
-            inputs = torch.cat([obs[:, time_id], goals[:, time_id]], dim=-1)
-            logits, value, hidden = workers(inputs, hidden)
+            logits, value, hidden = self._worker_forward(
+                workers, obs[:, time_id], goals[:, time_id], hidden
+            )
             logits = logits.masked_fill(~avail[:, time_id], -1e10)
             pis.append(torch.softmax(logits, dim=-1))
             values.append(value.squeeze(-1))

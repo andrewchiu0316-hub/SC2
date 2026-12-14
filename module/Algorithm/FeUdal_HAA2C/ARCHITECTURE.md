@@ -1,9 +1,9 @@
 # FeUdal_HAA2C：網路、更新公式與資料流
 
 目前 worker 的學習訊號是團隊外在 advantage 加上自己的內在 advantage。
-輪到 worker i 時，整份混合 advantage 乘上前面已更新 workers 的累積比率 factor，
-再乘上自己的 importance ratio。Manager 提供共用的外在 V；每個 worker
-另有自己的內在 critic。
+目前依序更新模式下，各 worker 的混合 advantage 乘自己的 importance ratio，
+也乘前面已更新 worker 的累積比率。Manager 提供共用的外在 V；每個 worker
+並由同一個 LSTM 的內在 value head 預測自己的內在回報。
 
 ## 網路組成
 
@@ -14,11 +14,10 @@
 | 網路 | 輸入與處理 | 輸出 | optimizer |
 | --- | --- | --- | --- |
 | 一個 Manager | global state → Linear(S,256) → LayerNorm → ReLU → Linear(256,256) → LayerNorm → ReLU → LSTM(256,256) | goal head：Linear(256,N×256)，逐 worker L2 normalize；value head：Linear(256,1) | 一個 Adam，同時負責 goal 與外在 value |
-| N 個獨立 worker actors | local observation → Linear(O,256) → LayerNorm → ReLU → Linear(256,256) → LayerNorm → ReLU → FiLM(goal) → ReLU → LSTM(256,256) → Linear(256,A) | masked action logits、categorical policy | 每個 actor 各一個 Adam |
-| N 個獨立 intrinsic critics | concat(global state, local observation_i, goal_i, remaining/c) → Linear(S+O+257,128) → LayerNorm → ReLU → Linear(128,128) → LayerNorm → ReLU → Linear(128,1) | 自己的 V_int_i | 每個 critic 各一個 Adam |
+| N 個獨立雙頭 workers | local observation → Linear(O,256) → LayerNorm → ReLU → Linear(256,256) → LayerNorm → ReLU → FiLM(goal) → ReLU → LSTM(256,256) | action head：Linear(256,A)；intrinsic value head：Linear(256,1) | 每個 worker 各一個 Adam，同時更新 policy 與內在 V |
 
-總共 1 + 2N 個網路模組及 1 + 2N 個 optimizers。沒有另外建立 worker 的外在 critic。
-Intrinsic critic 不共用 worker actor 的 encoder，也沒有 LSTM。
+總共 1 + N 個網路模組及 1 + N 個 optimizers。沒有另外建立 worker 的外在或內在 critic。
+每隻 worker 的動作頭與內在 value 頭共用 encoder、FiLM、LSTM。
 
 Manager 每一步讀取 global state、更新 hidden/cell、輸出 V_ext。
 只有每 c=10 步或新 episode 開始，才採用新 goal；其餘步維持當前 goal。
@@ -30,26 +29,23 @@ Actor 的 pre-FiLM 特徵稱為 z_t,i = f_i(o_t,i)。FiLM 用一個 Linear(256,5
 
 ## 內在獎勵
 
-每個 manager goal segment 結束時，用同一版 worker encoder 計算。令 (s) 為
-goal 發出的時刻，(e) 為 goal 替換、worker 死亡或 episode 結束前的最後一個
-有效狀態：
+每個 transition 執行動作後，用同一版 worker encoder 計算：
 
 \[
-\Delta z^{seg}_{s,i}=f_i(o_{e,i})-f_i(o_{s,i}),\qquad
-r^{int,seg}_{s,i}=\cos(\Delta z^{seg}_{s,i},g_{s,i}).
+\Delta z_{t,i}=f_i(o_{t+1,i})-f_i(o_{t,i}),\qquad
+r^{int}_{t,i}=\cos(\Delta z_{t,i},g_{t,i}).
 \]
 
 方向一致接近 +1、垂直接近 0、反方向接近 -1。Cosine 評估方向，沒有直接獎勵
-位移大小。程式使用 eps=1e-8；位移 norm 不大於 eps 時給 0。segment reward 只
-寫入該段最後一個有效 worker transition；前面的 transition reward 為 0，GAE 再將
-這個結果傳回同一段較早的 action。已死亡的 worker，以及從存活進入死亡的
-transition，segment reward 都設為 0，避免把死亡後缺失的 observation 當作達成 goal。
+位移大小。程式使用 eps=1e-8；位移 norm 不大於 eps 時給 0。
+已死亡的 worker，以及從存活進入死亡的 transition，內在 reward 都設為 0，
+避免把死亡後缺失的 observation 當作達成 goal。
 
 這裡的 g_t,i 是取樣 action 時保存的 goal。next observation 必須是這次 action
 造成的環境結果；平行 trainer 會先 store_transition_batch，再 reset 結束的環境。
 正常平行訓練會傳入 next_alive_masks；自訂 caller 若省略，視為 alive 狀態未變。
 
-segment reward 在 no_grad 下計算、存進 worker buffer，並且先於任何網路更新。
+reward 在 no_grad 下計算、存進 worker buffer，並且先於任何網路更新。
 同一批 rollout 的 reward 在後續 actor/critic epochs 中固定不重算。
 Encoder 仍然會在 actor 更新時改變，因此不同 rollout 的特徵空間可能漂移；
 這裡沒有使用 frozen/target encoder。
@@ -65,7 +61,7 @@ Encoder 仍然會在 actor 更新時改變，因此不同 rollout 的特徵空�
 A^{ext}_t=\delta^{ext}_t+\gamma\lambda(1-d_t)A^{ext}_{t+1}.
 \]
 
-內在 critic 預測「目前持有的 goal 在剩餘有效步數內」的折扣內在回報。
+worker 的內在 value head 預測「目前持有的 goal 在剩餘有效步數內」的折扣內在回報。
 令 b_t,i 表示存活，k_t 是執行 action 前的剩餘 goal 步數（10,9,...,1）。
 內在延續 mask 為：
 
@@ -81,8 +77,8 @@ A^{int}_{t,i}=\delta^{int}_{t,i}+\gamma\lambda m_{t,i}A^{int}_{t+1,i}.
 
 因此換 goal、死亡、episode 結束會切斷內在 GAE；換 goal 不會切斷外在 GAE。
 在同一 goal 中途截斷 rollout 時，內在尾端 value 使用 next state、next observation、
-同一個 goal 與 (k_t-1)/c 來 bootstrap。最後一個 goal action 取得整段的一次
-segment reward，但不 bootstrap 到下一個 goal。兩份 GAE 都使用 gamma=0.99、lambda=0.95。
+同一個 goal 與 action 後的 worker LSTM hidden 來 bootstrap。最後一個 goal action 仍會得到 reward，
+但不 bootstrap 到下一個 goal。兩份 GAE 都使用 gamma=0.99、lambda=0.95。
 
 兩種 critic targets 分開計算：
 
@@ -91,10 +87,18 @@ R^{ext}_t=A^{ext}_t+V^{ext,old}_t,\qquad
 R^{int}_{t,i}=A^{int}_{t,i}+V^{int,old}_{t,i}.
 \]
 
-以上是未 normalization 的 advantage。內在 critic 學未乘 beta 的內在 return。
+以上是未 normalization 的 advantage。內在 value head 學未乘 beta 的內在 return。
 beta 只用於 actor 的混合 advantage。
 
-## Worker 的 sequential update
+## Worker 的更新模式
+
+`config.yaml` 的 `worker_update_mode` 控制更新方式。預設為 `sequential`。
+消融實驗可設為 `synchronous`：每隻 worker 使用同一批 rollout 與固定的舊 policy log probability，
+`factor` 對所有 worker 都是 1；各自的 actor/optimizer 沒有共享參數，因此程式
+雖逐隻執行 optimizer step，更新目標等價於同步計算。設回 `sequential` 則恢復
+下面的前序比率累積。兩種模式的混合 advantage、PPO clip、epoch 和 critic 更新相同。
+
+以下公式中，同步模式令 \(factor_t=1\)；依序模式才會更新它。
 
 每次 rollout 更新重新選擇順序；fixed_order=false 時隨機排列 workers。
 factor 初始是每筆 team transition 一個 1，shape 為 [T,E]。
@@ -160,8 +164,9 @@ rollout-start hidden 重播每一步；每個環境的 terminal mask 分別清�
 用 R_ext 訓練 Manager encoder、LSTM 與 value head，共 5 個 value epochs。
 Value loss 本身不經過 goal head。
 
-各 intrinsic critic：使用自己的 R_int_i，只在 action 當時存活的樣本上取平均，
-執行 5 個 epochs。它的輸入與 target detach，梯度只更新自己的 critic。
+每隻 worker 的內在 value head：使用自己的 R_int_i，只在 action 當時存活的樣本上取平均。
+每個 actor epoch 將內在 value loss 加到 policy loss，以同一個 Adam 更新自己的 encoder、FiLM、LSTM 與雙頭。
+goal、observation、old value 與 return 都 detach，不讓梯度回傳到 Manager 或 rollout 資料。
 
 兩者都沿用 value clipping（0.2）及 Huber loss（delta=10）。若啟用 clipping，
 逐樣本採 max(Huber(R-V), Huber(R-V_clipped)) 再取平均；value loss coefficients
@@ -203,15 +208,11 @@ flowchart TD
     W --> ENV[環境 step]
     ENV --> EXT[團隊 r_ext]
     ENV --> ON[next local observation_i]
-    ON --> DZ[同一 encoder: z_segment_end - z_segment_start]
+    ON --> DZ[同一 encoder: z_next - z_t]
     Z --> DZ
     G --> RI[cosine intrinsic reward_i]
     DZ --> RI
-    S --> CI[獨立 intrinsic critic_i]
-    O --> CI
-    G --> CI
-    K[goal 剩餘步數 / c] --> CI
-    CI --> VI[V_int_i]
+    W --> VI[同一 LSTM 的 V_int_i 頭]
     VE --> AE[外在 GAE]
     EXT --> AE
     VI --> AI[個別內在 GAE]
@@ -227,19 +228,17 @@ flowchart TD
 
 1. 取樣時保存 obs、global state、held goal、remaining、action、old log probability、
    old V_ext、old V_int_i、alive、available actions，以及 recurrent rollout 起點。
-2. 每個環境 step 後先保存 0 的 r_int_i、intrinsic_done、尾端 intrinsic value，
-   同時保存外在 reward、done、外在尾端 value。goal segment 結束時才以段落起終點
-   計算一次 r_int_i，寫回該段最後一個有效 transition。
+2. 環境 step 後，用真實 next observation 計算並保存 r_int_i、intrinsic_done、
+   尾端 intrinsic value，同時保存外在 reward、done、外在尾端 value。
 3. Manager 段落結束時進行高層更新。平行路徑在 store_transition_batch 裡完成；
    單環境路徑在下一次 sample_action 收到 reward 時完成。
 4. 累積 T=200 步後，先固定外在/內在 GAE 與兩種 targets，再 sequential 更新
-   workers，接著訓練 Manager 的每步外在 V，最後更新各 intrinsic critic。
+   workers（policy 與內在 V 同時更新），接著訓練 Manager 的每步外在 V。
 5. 清空 worker buffer、保存新的 rollout-start hidden，繼續取樣。
 
-單環境若 worker rollout 與 Manager goal 同時到期，程式先結束 Manager goal
-段落並寫入 segment intrinsic reward，再更新 worker rollout；平行路徑同樣先在
-store 中結束 Manager 段落，再由 trainer 觸發 worker rollout 更新。兩種路徑的
-intrinsic reward 都會在 actor/critic 更新前固定。
+單環境若 worker rollout 與 Manager goal 同時到期，程式先更新 worker rollout，
+再更新 Manager 段落；平行路徑先在 store 中更新 Manager 段落，再由 trainer
+觸發 worker rollout 更新。兩種路徑的 intrinsic reward 都先計算並固定。
 
 | buffer 訊號 | 平行 shape |
 | --- | --- |
@@ -252,12 +251,12 @@ intrinsic reward 都會在 actor/critic 更新前固定。
 
 本模組的 intrinsic_coef 目前為 0.05；設為 0 時，actor 的 advantage 回到純外在形式。
 worker_ratio_clip 目前為 0.2，必須介於 0 與 1 之間；設得更小會讓 actor 更新更保守。
-Intrinsic critics 仍會收集與學習內在回報。平行訓練 console 現在會顯示平均
+內在 value heads 仍會收集與學習內在回報。平行訓練 console 現在會顯示平均
 intrinsic_reward 與 intrinsic_critic_loss，各 worker 的數值保存在 last_per_agent_*
 屬性中。
 
-Checkpoint 會保存所有 intrinsic critics 及各自 optimizer。舊 checkpoint 若沒有
-這些欄位，可載入 Manager/workers，並提示 intrinsic critics 保持新初始化狀態。
+Checkpoint 保存雙頭 workers 與各自 optimizer。舊 checkpoint 可沿用 worker policy，
+新內在 value heads 與 worker optimizer 重新初始化，載入時會顯示警告。
 
 選用方式：在 scripts/smac_feudal/training_config.yaml 設 algorithm: feudal_haa2c，
 或執行 train.py 時加 --algorithm feudal_haa2c。平行環境數量由 n_rollout_threads
@@ -273,9 +272,8 @@ Checkpoint 會保存所有 intrinsic critics 及各自 optimizer。舊 checkpoin
 重播、GAE、critic 梯度隔離，以及用解析 Bernoulli policy gradient 驗證整份混合
 advantage 確實乘上累積 factor 和自己的 ratio。
 
-這是加入個別內在目標的實驗性混合算法。其內在 reward 採 goal segment 位移與
-該段起點 goal 的 cosine，並限定當前 goal 的回報期間；不是原始 FeUdal 的完整
-歷史 goal 平均公式。
+這是加入個別內在目標的實驗性混合算法。其內在 reward 採每步位移與當前持有 goal
+的 cosine，並限定當前 goal 的回報期間；不是原始 FeUdal 的完整歷史 goal 平均公式。
 [FeUdal 原論文](https://proceedings.mlr.press/v70/vezhnevets17a.html)提供層級 goal 的背景。
 原版 [HARL/HAA2C](https://www.jmlr.org/papers/v25/23-0488.html) 的共同目標理論，
 不能因為保留 factor 就直接延伸到這個個別內在目標版本；效果仍需用 SC2 訓練評估。

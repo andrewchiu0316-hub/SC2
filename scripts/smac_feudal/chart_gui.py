@@ -15,15 +15,38 @@ from matplotlib import colormaps
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-RUNS_ROOT = Path("E:/SC2-runs") if Path("E:/SC2-runs").exists() else PROJECT_ROOT / "runs"
+RUNS_ROOTS = (PROJECT_ROOT / "runs", Path("E:/SC2-runs"))
 PLOT_OPTIONS = [
     ("return", "Episode return"),
     ("episode_steps", "Steps per episode"),
     ("allied_kills", "Enemy units killed"),
     ("allied_survivors", "Allied units remaining"),
     ("rolling_win_rate", "Win rate"),
-    ("advantages", "Episode advantages / ratio"),
+    ("advantages", "Advantage magnitude / ratio"),
 ]
+ALL_MAPS_LABEL = "全部地圖"
+
+
+def discover_runs() -> list[Path]:
+    runs = {}
+    for root in RUNS_ROOTS:
+        if not root.is_dir():
+            continue
+        for candidate in root.iterdir():
+            if not candidate.is_dir():
+                continue
+            directories = [candidate]
+            if candidate.name.startswith("comparison_"):
+                directories.extend(path for path in candidate.iterdir() if path.is_dir())
+            for directory in directories:
+                metrics = next(
+                    (directory / name for name in ("metrics.csv", "metrics.json")
+                     if (directory / name).is_file()),
+                    None,
+                )
+                if metrics is not None:
+                    runs[directory.resolve()] = metrics.stat().st_mtime
+    return sorted(runs, key=runs.__getitem__, reverse=True)
 
 
 def read_rows(run_dir: Path) -> list[dict[str, float]]:
@@ -42,6 +65,28 @@ def read_rows(run_dir: Path) -> list[dict[str, float]]:
             row["episode_steps"] = row["environment_steps"] - previous_total
         previous_total = row["environment_steps"]
     return rows
+
+
+def read_task_rows(run_dir: Path) -> dict[str, list[dict[str, float]]]:
+    """Read each map's episode metrics from an MT run, including live CSVs."""
+    path = run_dir / "task_metrics.csv"
+    if not path.is_file():
+        return {}
+    by_map: dict[str, list[dict[str, float]]] = {}
+    with path.open("r", newline="", encoding="utf-8") as stream:
+        for row in csv.DictReader(stream):
+            try:
+                map_name = row["map_name"]
+                parsed = {
+                    key: float(value)
+                    for key, value in row.items()
+                    if key != "map_name"
+                }
+            except (KeyError, TypeError, ValueError):
+                continue
+            if map_name:
+                by_map.setdefault(map_name, []).append(parsed)
+    return by_map
 
 
 def read_advantage_rows(run_dir: Path) -> list[dict[str, float]]:
@@ -107,11 +152,18 @@ def run_details(run_dir: Path) -> tuple[str, str, int, str]:
     if config_path.exists():
         config = json.loads(config_path.read_text(encoding="utf-8"))
     modified = datetime.fromtimestamp(run_dir.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-    map_name = str(
-        config.get("map", config.get("env_args", {}).get("map_name", run_dir.name.rsplit("_", 1)[-1]))
+    map_name = (
+        ", ".join(config["maps"])
+        if str(config.get("algorithm", "")).lower() == "feudal_haa2cmt"
+        else str(config.get(
+            "map", config.get("env_args", {}).get("map_name", run_dir.name.rsplit("_", 1)[-1])
+        ))
     )
     episodes = int(rows[-1]["episode"]) if rows else 0
-    return modified, map_name, episodes, run_dir.name
+    name = run_dir.name
+    if run_dir.parent.name.startswith("comparison_"):
+        name = f"{run_dir.parent.name}/{name}"
+    return modified, map_name, episodes, name
 
 
 class ChartApp:
@@ -144,6 +196,17 @@ class ChartApp:
             ttk.Checkbutton(
                 option_frame, text=label, variable=self.plot_options[key]
             ).grid(row=index // 2, column=index % 2, sticky=tk.W, padx=4, pady=2)
+        self.map_filter = tk.StringVar(value=ALL_MAPS_LABEL)
+        ttk.Label(option_frame, text="地圖").grid(
+            row=math.ceil(len(PLOT_OPTIONS) / 2), column=0, sticky=tk.W, padx=4, pady=(8, 2)
+        )
+        self.map_selector = ttk.Combobox(
+            option_frame, textvariable=self.map_filter, state="readonly", width=18
+        )
+        self.map_selector.grid(
+            row=math.ceil(len(PLOT_OPTIONS) / 2), column=1, sticky=tk.W, padx=4, pady=(8, 2)
+        )
+        self.map_selector.bind("<<ComboboxSelected>>", lambda _event: self.show_selected())
 
         columns = ("checked", "time", "map", "episodes", "name")
         self.table = ttk.Treeview(left, columns=columns, show="headings", selectmode="extended")
@@ -154,7 +217,7 @@ class ChartApp:
         self.table.heading("name", text="紀錄名稱")
         self.table.column("checked", width=48, anchor=tk.CENTER, stretch=False)
         self.table.column("time", width=145, anchor=tk.CENTER, stretch=False)
-        self.table.column("map", width=55, anchor=tk.CENTER, stretch=False)
+        self.table.column("map", width=100, anchor=tk.CENTER, stretch=False)
         self.table.column("episodes", width=55, anchor=tk.CENTER, stretch=False)
         self.table.column("name", width=230, anchor=tk.W)
 
@@ -184,26 +247,26 @@ class ChartApp:
         self.checked.clear()
         for item in self.table.get_children():
             self.table.delete(item)
-        if not RUNS_ROOT.exists():
-            self.status.config(text=f"找不到紀錄資料夾：{RUNS_ROOT}")
-            return
-        runs = sorted(
-            (
-                path
-                for path in RUNS_ROOT.iterdir()
-                if (path / "metrics.csv").is_file() or (path / "metrics.json").is_file()
-            ),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )
+        runs = discover_runs()
+        available_maps: set[str] = set()
         for run_dir in runs:
             try:
                 modified, map_name, episodes, name = run_details(run_dir)
+                config_path = run_dir / "config.json"
+                config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+                if str(config.get("algorithm", "")).lower() == "feudal_haa2cmt":
+                    available_maps.update(str(value) for value in config.get("maps", []))
+                elif config.get("map"):
+                    available_maps.add(str(config["map"]))
                 self.table.insert(
                     "", tk.END, iid=str(run_dir), values=("☐", modified, map_name, episodes, name)
                 )
             except Exception:
                 continue
+        map_choices = [ALL_MAPS_LABEL, *sorted(available_maps)]
+        self.map_selector.configure(values=map_choices)
+        if self.map_filter.get() not in map_choices:
+            self.map_filter.set(ALL_MAPS_LABEL)
         first_item = self.table.get_children()
         if first_item:
             row_id = first_item[0]
@@ -241,6 +304,7 @@ class ChartApp:
             return
         try:
             titles = dict(PLOT_OPTIONS)
+            selected_map = self.map_filter.get()
             self.figure.clear()
             column_count = 1 if len(selected_keys) == 1 else 2
             row_count = math.ceil(len(selected_keys) / column_count)
@@ -248,22 +312,57 @@ class ChartApp:
             plot_axes = list(axes.flat)
             colors = colormaps["tab10"]
             runs = []
+            single_maps = {}
             for run_index, run_dir in enumerate(sorted(self.checked, key=lambda path: path.name)):
                 rows = read_rows(run_dir)
                 if not rows:
                     continue
                 config_path = run_dir / "config.json"
                 config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+                single_maps[run_dir] = str(config.get("map", config.get("env_args", {}).get("map_name", "")))
                 smoothing = float(config.get("smoothing", 0.99))
                 runs.append((run_dir, rows, smoothing, colors(run_index % 10)))
             if not runs:
                 raise ValueError("所選紀錄尚無 episode 資料。")
+            task_rows = {run_dir: read_task_rows(run_dir) for run_dir, *_ in runs}
+            map_names = sorted({name for grouped in task_rows.values() for name in grouped})
+            map_colors = {
+                name: colormaps["tab10"](index % 10)
+                for index, name in enumerate(map_names)
+            }
 
             for axis, key in zip(plot_axes, selected_keys):
                 if key == "advantages":
-                    self._plot_advantages(axis, runs)
+                    if selected_map != ALL_MAPS_LABEL and any(task_rows.values()):
+                        axis.text(
+                            0.5, 0.5, "Advantage data is pooled across maps",
+                            ha="center", va="center", transform=axis.transAxes,
+                        )
+                        axis.set_title("Advantages: all maps only")
+                    else:
+                        self._plot_advantages(axis, runs)
                     continue
-                for run_dir, rows, smoothing, color in runs:
+                has_lines = False
+                for run_index, (run_dir, rows, smoothing, color) in enumerate(runs):
+                    grouped = task_rows[run_dir]
+                    if grouped:
+                        for map_name, map_rows in grouped.items():
+                            if selected_map != ALL_MAPS_LABEL and map_name != selected_map:
+                                continue
+                            steps = [row["environment_steps"] for row in map_rows]
+                            values = [row[key] for row in map_rows]
+                            map_color = map_colors[map_name]
+                            axis.plot(steps, values, linewidth=0.6, alpha=0.05, color=map_color)
+                            axis.plot(
+                                steps, smooth(values, smoothing), linewidth=1.8,
+                                linestyle=("-", "--", ":", "-.")[run_index % 4],
+                                color=map_color,
+                                label=f"{map_name} ({run_dir.name})" if len(runs) > 1 else map_name,
+                            )
+                            has_lines = True
+                        continue
+                    if selected_map != ALL_MAPS_LABEL and single_maps[run_dir] != selected_map:
+                        continue
                     environment_steps = [row["environment_steps"] for row in rows]
                     values = [row[key] for row in rows]
                     # Preserve the unsmoothed signal faintly beneath the comparison line.
@@ -275,10 +374,21 @@ class ChartApp:
                         environment_steps, smooth(values, smoothing), linewidth=1.8,
                         alpha=0.85, color=color, label=run_dir.name,
                     )
-                axis.set_title(titles[key])
+                    has_lines = True
+                axis.set_title(
+                    f"{titles[key]} — {selected_map}"
+                    if selected_map != ALL_MAPS_LABEL
+                    else f"{titles[key]} by map" if map_names else titles[key]
+                )
                 axis.set_xlabel("Environment steps")
                 axis.grid(alpha=0.25)
-                axis.legend(fontsize=8)
+                if has_lines:
+                    axis.legend(fontsize=8)
+                else:
+                    axis.text(
+                        0.5, 0.5, "No data for selected map",
+                        ha="center", va="center", transform=axis.transAxes,
+                    )
                 if key == "rolling_win_rate":
                     axis.set_ylim(-0.02, 1.02)
             for axis in plot_axes[len(selected_keys):]:
@@ -298,71 +408,55 @@ class ChartApp:
         ratio_axis = axis.twinx()
         has_advantages = False
         has_ratios = False
-        for run_dir, _rows, smoothing, color in runs:
+        line_count = len(runs) * 4
+        palette = colormaps["tab10"] if line_count <= 10 else colormaps["hsv"]
+        for run_index, (run_dir, _rows, smoothing, _color) in enumerate(runs):
             advantage_rows = read_advantage_rows(run_dir)
-            episode_rows = [
-                row for row in advantage_rows
-                if math.isfinite(row.get("episode", float("nan")))
-            ]
-            for key, label, style in (
-                ("external_advantage_mean", "mean A_ext", "-"),
-                ("intrinsic_advantage_mean", "mean A_int raw", "--"),
-                ("weighted_intrinsic_advantage_mean", "mean beta A_int", ":"),
-            ):
+            for series_index, (key, label, style) in enumerate((
+                ("external_advantage_abs_mean", "|A_ext|", "-"),
+                ("intrinsic_advantage_abs_mean", "|A_int| raw", "--"),
+                ("weighted_intrinsic_advantage_abs_mean", "|beta A_int|", ":"),
+            )):
                 valid_rows = [
-                    row for row in episode_rows
+                    row for row in advantage_rows
                     if math.isfinite(row.get(key, float("nan")))
                 ]
                 if not valid_rows:
                     continue
                 has_advantages = True
                 axis.plot(
-                    [row["episode"] for row in valid_rows],
+                    [row["environment_steps"] for row in valid_rows],
                     smooth([row[key] for row in valid_rows], smoothing),
-                    linestyle=style, linewidth=1.5, alpha=0.85, color=color,
+                    linestyle=style, linewidth=1.5, alpha=0.85,
+                    color=palette(
+                        run_index * 4 + series_index
+                        if line_count <= 10
+                        else (run_index * 4 + series_index) / line_count
+                    ),
                     label=f"{run_dir.name} {label}",
                 )
             ratio_rows = [
-                row for row in episode_rows
+                row for row in advantage_rows
                 if math.isfinite(row.get("intrinsic_to_external_advantage_ratio", float("nan")))
             ]
             if ratio_rows:
                 has_ratios = True
                 ratio_axis.plot(
-                    [row["episode"] for row in ratio_rows],
+                    [row["environment_steps"] for row in ratio_rows],
                     smooth(
                         [row["intrinsic_to_external_advantage_ratio"] for row in ratio_rows],
                         smoothing,
                     ),
-                    linestyle="-.", linewidth=1.4, alpha=0.85, color=color,
+                    linestyle="-.", linewidth=1.4, alpha=0.85,
+                    color=palette(
+                        run_index * 4 + 3
+                        if line_count <= 10
+                        else (run_index * 4 + 3) / line_count
+                    ),
                     label=f"{run_dir.name} int/ext",
                 )
-            raw_ratio_rows = [
-                row for row in episode_rows
-                if math.isfinite(row.get("intrinsic_advantage_abs_mean", float("nan")))
-                and math.isfinite(row.get("external_advantage_abs_mean", float("nan")))
-                and row["external_advantage_abs_mean"] > 0
-            ]
-            if raw_ratio_rows:
-                has_ratios = True
-                raw_ratios = []
-                for row in raw_ratio_rows:
-                    ratio = row.get("intrinsic_to_external_raw_ratio", float("nan"))
-                    if not math.isfinite(ratio):
-                        ratio = (
-                            row["intrinsic_advantage_abs_mean"]
-                            / row["external_advantage_abs_mean"]
-                        )
-                    raw_ratios.append(ratio)
-                ratio_axis.plot(
-                    [row["episode"] for row in raw_ratio_rows],
-                    smooth(raw_ratios, smoothing),
-                    linestyle="--", linewidth=1.4, alpha=0.85, color=color,
-                    label=f"{run_dir.name} raw int/ext",
-                )
-        axis.axhline(0.0, color="black", linewidth=0.8)
-        axis.set_title("Episode-mean raw advantages and magnitude ratios")
-        axis.set_xlabel("Completed episode")
+        axis.set_title("Advantage magnitude per rollout update")
+        axis.set_xlabel("Environment steps")
         axis.grid(alpha=0.25)
         if has_advantages:
             axis.legend(loc="upper left", fontsize=7)
@@ -378,15 +472,7 @@ def main() -> None:
     parser.add_argument("--check", action="store_true", help="只檢查紀錄，不開啟 GUI。")
     args = parser.parse_args()
     if args.check:
-        runs = (
-            [
-                path
-                for path in RUNS_ROOT.iterdir()
-                if (path / "metrics.csv").is_file() or (path / "metrics.json").is_file()
-            ]
-            if RUNS_ROOT.exists()
-            else []
-        )
+        runs = discover_runs()
         print(f"GUI_CHECK_OK records={len(runs)}")
         return
     root = tk.Tk()

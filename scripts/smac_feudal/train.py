@@ -26,15 +26,20 @@ for source_dir in (PROJECT_ROOT, PROJECT_ROOT / "vendor" / "smac", PROJECT_ROOT 
     if str(source_dir) not in sys.path:
         sys.path.insert(0, str(source_dir))
 
-from smac.env import StarCraft2Env
+from scripts.smac_feudal.spawn_env import TrainingSC2Env
 from parallel_env import SubprocSMACVecEnv
+from checkpoint_retention import prune_periodic_checkpoints
 
 
 ALGORITHM_MODULES = {
+    "mappo": "module.Algorithm.MAPPO.algorithm",
     "feudal": "module.Algorithm.FeUdal.algorithm",
     "feudal_haa2c": "module.Algorithm.FeUdal_HAA2C.algorithm",
+    "feudal_haa2c_test": "module.Algorithm.FeUdal_HAA2C_test.algorithm",
+    "feudal_haa2cmt": "module.Algorithm.FeUdal_HAA2CMT.algorithm",
     "feudal_test": "module.Algorithm.FeUdal_test.algorithm",
     "gc_mrl": "module.Algorithm.GC_MRL.algorithm",
+    "gc_mrl_test": "module.Algorithm.GC_MRL_test.algorithm",
     "haa2c": "module.Algorithm.HAA2C.algorithm",
     "qmix": "module.Algorithm.QMIX.algorithm",
 }
@@ -57,12 +62,11 @@ METRIC_FIELDS = [
     "won",
     "rolling_win_rate",
 ]
+TASK_METRIC_FIELDS = [*METRIC_FIELDS, "task_id", "map_name"]
 ADVANTAGE_FIELDS = [
-    "episode",
     "environment_steps",
     "external_advantage_mean",
     "intrinsic_advantage_mean",
-    "weighted_intrinsic_advantage_mean",
     "external_advantage_abs_mean",
     "intrinsic_advantage_abs_mean",
     "weighted_intrinsic_advantage_abs_mean",
@@ -110,7 +114,7 @@ def write_tensorboard_metrics(writer: SummaryWriter, row: dict[str, float]) -> N
 
 
 def advantage_row(agent, environment_steps: int) -> dict[str, float] | None:
-    """Legacy rollout-level FeUdal summary; episode rows use the helpers below."""
+    """Return one raw-GAE summary row after a FeUdal HAA2C worker update."""
     required = (
         "last_worker_mean_external_advantage",
         "last_worker_mean_intrinsic_advantage",
@@ -123,13 +127,9 @@ def advantage_row(agent, environment_steps: int) -> dict[str, float] | None:
     if not all(hasattr(agent, name) for name in required):
         return None
     return {
-        "episode": float("nan"),
         "environment_steps": float(environment_steps),
         "external_advantage_mean": float(agent.last_worker_mean_external_advantage),
         "intrinsic_advantage_mean": float(agent.last_worker_mean_intrinsic_advantage),
-        "weighted_intrinsic_advantage_mean": float(
-            agent.intrinsic_coef * agent.last_worker_mean_intrinsic_advantage
-        ),
         "external_advantage_abs_mean": float(
             agent.last_worker_mean_abs_external_advantage
         ),
@@ -148,108 +148,8 @@ def advantage_row(agent, environment_steps: int) -> dict[str, float] | None:
     }
 
 
-def new_episode_advantage_totals() -> dict[str, float]:
-    """Create accumulators weighted by valid worker actions in one episode."""
-    return {
-        "count": 0.0,
-        "external_sum": 0.0,
-        "intrinsic_sum": 0.0,
-        "weighted_intrinsic_sum": 0.0,
-        "external_abs_sum": 0.0,
-        "intrinsic_abs_sum": 0.0,
-        "weighted_intrinsic_abs_sum": 0.0,
-    }
-
-
-def accumulate_episode_advantages(
-    totals_by_episode: dict[int, dict[str, float]],
-    episode_tokens: list[np.ndarray],
-    external_advantages: torch.Tensor,
-    intrinsic_advantages: torch.Tensor,
-    alive_masks: torch.Tensor,
-    intrinsic_coef: float,
-) -> None:
-    """Accumulate raw GAEs by the environment episode that generated each step."""
-    external = external_advantages.detach().cpu().numpy()
-    intrinsic = intrinsic_advantages.detach().cpu().numpy()
-    alive = alive_masks.detach().cpu().numpy() > 0
-    if len(episode_tokens) != external.shape[0]:
-        raise ValueError("Advantage samples and episode-token history differ")
-    if intrinsic.shape != alive.shape:
-        raise ValueError("Intrinsic advantages and alive masks must have the same shape")
-
-    for time_index, tokens in enumerate(episode_tokens):
-        if len(tokens) != external.shape[1]:
-            raise ValueError("Episode tokens do not match the environment count")
-        for env_id, token in enumerate(tokens):
-            active = alive[time_index, env_id]
-            active_count = int(active.sum())
-            if active_count == 0:
-                continue
-            totals = totals_by_episode.setdefault(
-                int(token), new_episode_advantage_totals()
-            )
-            external_value = float(external[time_index, env_id])
-            intrinsic_values = intrinsic[time_index, env_id, active]
-            weighted_intrinsic_values = intrinsic_coef * intrinsic_values
-            totals["count"] += active_count
-            totals["external_sum"] += external_value * active_count
-            totals["intrinsic_sum"] += float(intrinsic_values.sum())
-            totals["weighted_intrinsic_sum"] += float(weighted_intrinsic_values.sum())
-            totals["external_abs_sum"] += abs(external_value) * active_count
-            totals["intrinsic_abs_sum"] += float(np.abs(intrinsic_values).sum())
-            totals["weighted_intrinsic_abs_sum"] += float(
-                np.abs(weighted_intrinsic_values).sum()
-            )
-
-
-def episode_advantage_row(
-    episode: int, environment_steps: int, totals: dict[str, float]
-) -> dict[str, float] | None:
-    """Convert one completed episode's raw-GAE totals into chart values."""
-    count = totals["count"]
-    if count <= 0:
-        return None
-    external_abs_mean = totals["external_abs_sum"] / count
-    intrinsic_abs_mean = totals["intrinsic_abs_sum"] / count
-    weighted_intrinsic_abs_mean = totals["weighted_intrinsic_abs_sum"] / count
-    denominator = max(external_abs_mean, 1e-8)
-    return {
-        "episode": float(episode),
-        "environment_steps": float(environment_steps),
-        "external_advantage_mean": totals["external_sum"] / count,
-        "intrinsic_advantage_mean": totals["intrinsic_sum"] / count,
-        "weighted_intrinsic_advantage_mean": totals[
-            "weighted_intrinsic_sum"
-        ] / count,
-        "external_advantage_abs_mean": external_abs_mean,
-        "intrinsic_advantage_abs_mean": intrinsic_abs_mean,
-        "weighted_intrinsic_advantage_abs_mean": weighted_intrinsic_abs_mean,
-        "intrinsic_to_external_raw_ratio": intrinsic_abs_mean / denominator,
-        "intrinsic_to_external_advantage_ratio": (
-            weighted_intrinsic_abs_mean / denominator
-        ),
-    }
-
-
-def pop_completed_episode_advantage_rows(
-    totals_by_episode: dict[int, dict[str, float]],
-    completed_metadata: dict[int, tuple[int, int]],
-) -> list[dict[str, float]]:
-    """Return chart rows once every transition of a finished episode is known."""
-    rows = []
-    for token, (episode, environment_steps) in list(completed_metadata.items()):
-        totals = totals_by_episode.pop(token, None)
-        if totals is not None:
-            row = episode_advantage_row(episode, environment_steps, totals)
-            if row is not None:
-                rows.append(row)
-        del completed_metadata[token]
-    return rows
-
-
 def intrinsic_reward_row(agent, environment_steps: int) -> dict[str, float] | None:
-    """Return the raw mean over completed, valid goal-segment rewards."""
+    """Return the un-smoothed rollout mean of the raw intrinsic reward."""
     if not hasattr(agent, "last_worker_mean_intrinsic_reward"):
         return None
     return {
@@ -377,7 +277,7 @@ def plot_intrinsic_rewards(rows: list[dict[str, float]], destination: Path) -> N
     fig, axis = plt.subplots(figsize=(13, 5), constrained_layout=True)
     axis.plot(environment_steps, rewards, color="tab:purple", linewidth=0.7)
     axis.axhline(0.0, color="black", linewidth=0.8)
-    axis.set_title("Raw goal-segment intrinsic reward per rollout update (no smoothing)")
+    axis.set_title("Raw intrinsic reward per rollout update (no smoothing)")
     axis.set_xlabel("Environment steps")
     axis.set_ylabel("Intrinsic reward mean")
     axis.grid(alpha=0.25)
@@ -404,7 +304,7 @@ def plot_intrinsic_alignment(
     )
     manager_axis.axhline(0.0, color="black", linewidth=0.8)
     manager_axis.set_ylim(-1.05, 1.05)
-    manager_axis.set_title("Raw manager-goal alignment and per-worker segment reward")
+    manager_axis.set_title("Raw manager-goal alignment and per-worker intrinsic reward")
     manager_axis.set_ylabel("Manager cosine")
     manager_axis.grid(alpha=0.25)
     manager_axis.legend(loc="best")
@@ -421,7 +321,7 @@ def plot_intrinsic_alignment(
         )
     worker_axis.axhline(0.0, color="black", linewidth=0.8)
     worker_axis.set_xlabel("Environment steps")
-    worker_axis.set_ylabel("Raw goal-segment intrinsic reward")
+    worker_axis.set_ylabel("Raw intrinsic reward")
     worker_axis.grid(alpha=0.25)
     worker_axis.legend(loc="best", ncol=4, fontsize="small")
     figure.savefig(destination, dpi=150)
@@ -511,11 +411,27 @@ def parse_args() -> argparse.Namespace:
         defaults = yaml.safe_load(stream) or {}
     parser = argparse.ArgumentParser(description="Train a multi-agent algorithm on a SMAC battle map.")
     parser.add_argument("--map", default=defaults.get("map", "8m"))
-    parser.add_argument("--algorithm", default=defaults.get("algorithm", "feudal"), choices=sorted(ALGORITHM_MODULES))
+    parser.add_argument(
+        "--maps", nargs="+", default=defaults.get("maps", ["3s5z", "8m"]),
+        help="Maps for feudal_haa2cMT, assigned to persistent environment slots",
+    )
+    parser.add_argument("--algorithm", type=str.lower, default=str(defaults.get("algorithm", "feudal")).lower(), choices=sorted(ALGORITHM_MODULES))
     parser.add_argument(
         "--total-steps", type=int, default=int(defaults.get("total_steps", 1_600_000))
     )
     parser.add_argument("--seed", type=int, default=int(defaults.get("seed", 1)))
+    parser.add_argument(
+        "--random-spawn",
+        action=argparse.BooleanOptionalAction,
+        default=defaults.get("random_spawn", False),
+        help="Randomly choose a SMACv2-style mirror or surround opening",
+    )
+    parser.add_argument(
+        "--spawn-surround-probability",
+        type=float,
+        default=float(defaults.get("spawn_surround_probability", 0.5)),
+        help="Probability of a surround opening when random spawning is enabled",
+    )
     parser.add_argument("--difficulty", default=str(defaults.get("difficulty", "7")))
     parser.add_argument("--step-mul", type=int, default=int(defaults.get("step_mul", 8)))
     parser.add_argument(
@@ -539,10 +455,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--checkpoint-every", type=int, default=int(defaults.get("checkpoint_every", 100))
     )
+    parser.add_argument(
+        "--checkpoint-keep-last", type=int,
+        default=int(defaults.get("checkpoint_keep_last", 2)),
+        help="Number of periodic episode checkpoints retained per replica",
+    )
     run_dir = defaults.get("run_dir")
     resume = defaults.get("resume_checkpoint")
     parser.add_argument("--run-dir", type=Path, default=Path(run_dir) if run_dir else None)
-    parser.add_argument("--resume", type=Path, default=Path(resume) if resume else None)
+    resume_group = parser.add_mutually_exclusive_group()
+    resume_group.add_argument("--resume", type=Path, default=Path(resume) if resume else None)
+    resume_group.add_argument("--fresh", dest="resume", action="store_const", const=None)
     parser.add_argument(
         "--save-replay", action="store_true", default=bool(defaults.get("save_replay", False))
     )
@@ -564,6 +487,7 @@ def plot_metrics(
     window: int,
     smoothing: float,
     advantage_rows: list[dict[str, float]] | None = None,
+    task_rows_by_map: dict[str, list[dict[str, float]]] | None = None,
 ) -> None:
     if not rows:
         return
@@ -577,6 +501,23 @@ def plot_metrics(
     ]
     fig, axes = plt.subplots(3, 2, figsize=(13, 11), constrained_layout=True)
     for axis, (key, label) in zip(axes.flat, series):
+        if task_rows_by_map and key in {"return", "rolling_win_rate"}:
+            for map_id, (map_name, map_rows) in enumerate(sorted(task_rows_by_map.items())):
+                if not map_rows:
+                    continue
+                map_steps = [row["environment_steps"] for row in map_rows]
+                map_values = [row[key] for row in map_rows]
+                color = plt.get_cmap("tab10")(map_id % 10)
+                axis.plot(map_steps, map_values, linewidth=0.7, alpha=0.15, color=color)
+                axis.plot(
+                    map_steps, smooth(map_values, smoothing), linewidth=1.8,
+                    color=color, label=map_name,
+                )
+            axis.legend(title="Map", fontsize=8)
+            axis.set_title(f"{label} by map")
+            axis.set_xlabel("Environment steps")
+            axis.grid(alpha=0.25)
+            continue
         values = [r[key] for r in rows]
         axis.plot(
             environment_steps, values, linewidth=0.8, alpha=0.18, color="tab:blue"
@@ -592,26 +533,22 @@ def plot_metrics(
         axis.grid(alpha=0.25)
     axes.flat[4].set_ylim(-0.02, 1.02)
     advantage_axis = axes.flat[5]
-    episode_rows = [
-        row for row in (advantage_rows or [])
-        if np.isfinite(row.get("episode", np.nan))
-    ]
-    if episode_rows:
+    if advantage_rows:
         for key, label, color in (
-            ("external_advantage_mean", "mean A_ext", "tab:blue"),
-            ("intrinsic_advantage_mean", "mean A_int raw", "tab:orange"),
+            ("external_advantage_abs_mean", "|A_ext|", "tab:blue"),
+            ("intrinsic_advantage_abs_mean", "|A_int| raw", "tab:orange"),
             (
-                "weighted_intrinsic_advantage_mean",
-                "mean beta A_int",
+                "weighted_intrinsic_advantage_abs_mean",
+                "|beta A_int|",
                 "tab:green",
             ),
         ):
             valid_rows = [
-                row for row in episode_rows if np.isfinite(row.get(key, np.nan))
+                row for row in advantage_rows if np.isfinite(row.get(key, np.nan))
             ]
             if not valid_rows:
                 continue
-            advantage_steps = [row["episode"] for row in valid_rows]
+            advantage_steps = [row["environment_steps"] for row in valid_rows]
             values = [row[key] for row in valid_rows]
             advantage_axis.plot(
                 advantage_steps, values, linewidth=0.7, alpha=0.18, color=color
@@ -626,7 +563,7 @@ def plot_metrics(
         ratio_axis = advantage_axis.twinx()
         raw_ratio_rows = [
             row
-            for row in episode_rows
+            for row in advantage_rows
             if np.isfinite(row.get("intrinsic_advantage_abs_mean", np.nan))
             and np.isfinite(row.get("external_advantage_abs_mean", np.nan))
             and row["external_advantage_abs_mean"] > 0
@@ -642,7 +579,7 @@ def plot_metrics(
                     )
                 raw_ratios.append(ratio)
             ratio_axis.plot(
-                [row["episode"] for row in raw_ratio_rows],
+                [row["environment_steps"] for row in raw_ratio_rows],
                 smooth(raw_ratios, smoothing),
                 linewidth=1.5,
                 linestyle="-.",
@@ -651,12 +588,12 @@ def plot_metrics(
             )
         ratio_rows = [
             row
-            for row in episode_rows
+            for row in advantage_rows
             if np.isfinite(row.get("intrinsic_to_external_advantage_ratio", np.nan))
         ]
         if ratio_rows:
             ratio_axis.plot(
-                [row["episode"] for row in ratio_rows],
+                [row["environment_steps"] for row in ratio_rows],
                 smooth(
                     [row["intrinsic_to_external_advantage_ratio"] for row in ratio_rows],
                     smoothing,
@@ -677,11 +614,44 @@ def plot_metrics(
             0.5, 0.5, "No advantage data", ha="center", va="center",
             transform=advantage_axis.transAxes,
         )
-    advantage_axis.axhline(0.0, color="black", linewidth=0.8)
-    advantage_axis.set_title("Episode-mean raw advantages and magnitude ratios")
-    advantage_axis.set_xlabel("Completed episode")
+    advantage_axis.set_title("Advantage magnitude per rollout step")
+    advantage_axis.set_xlabel("Environment steps")
     advantage_axis.grid(alpha=0.25)
     fig.suptitle(f"SMAC training - smoothing {smoothing:.2f}")
+    fig.savefig(destination, dpi=150)
+    plt.close(fig)
+
+
+def plot_task_performance(
+    task_rows_by_map: dict[str, list[dict[str, float]]],
+    destination: Path,
+    smoothing: float,
+    window: int,
+) -> None:
+    """Show each MT map's return and own rolling win rate."""
+    if not any(task_rows_by_map.values()):
+        return
+    fig, axes = plt.subplots(2, 1, figsize=(12, 8), constrained_layout=True)
+    for map_id, (map_name, rows) in enumerate(sorted(task_rows_by_map.items())):
+        if not rows:
+            continue
+        steps = [row["environment_steps"] for row in rows]
+        color = plt.get_cmap("tab10")(map_id % 10)
+        for axis, key in zip(axes, ("return", "rolling_win_rate")):
+            values = [row[key] for row in rows]
+            axis.plot(steps, values, linewidth=0.7, alpha=0.15, color=color)
+            axis.plot(
+                steps, smooth(values, smoothing), linewidth=1.8,
+                color=color, label=map_name,
+            )
+    axes[0].set_title("Episode return by map")
+    axes[1].set_title(f"Win rate by map (last {window} episodes per map)")
+    axes[1].set_ylim(-0.02, 1.02)
+    for axis in axes:
+        axis.set_xlabel("Environment steps")
+        axis.grid(alpha=0.25)
+        axis.legend(title="Map")
+    fig.suptitle(f"Multi-task SMAC performance — smoothing {smoothing:.2f}")
     fig.savefig(destination, dpi=150)
     plt.close(fig)
 
@@ -699,14 +669,24 @@ def checkpoint(
     torch.save(agent.save_model(payload), path)
 
 
+def periodic_checkpoint(agent, episode: int, env_steps: int,
+                        path: Path, keep_last: int) -> None:
+    checkpoint(agent, episode, env_steps, path)
+    prune_periodic_checkpoints(path.parent, keep_last)
+
+
 def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
     env_count = int(args.n_rollout_threads)
     if env_count < 2:
         raise ValueError("Parallel HAA2C requires at least two rollout threads")
+    multitask = args.algorithm == "feudal_haa2cmt"
+    initial_maps = [args.maps[rank % len(args.maps)] for rank in range(env_count)] if multitask else None
     env_kwargs = [
         {
-            "map_name": args.map,
+            "map_name": initial_maps[rank] if multitask else args.map,
             "seed": args.seed + rank * 1000,
+            "random_spawn": args.random_spawn,
+            "spawn_surround_probability": args.spawn_surround_probability,
             "difficulty": args.difficulty,
             "step_mul": args.step_mul,
             "reward_only_positive": True,
@@ -719,6 +699,7 @@ def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
         env_kwargs, startup_batch_size=args.sc2_startup_batch_size
     )
     csv_file = None
+    task_metrics_file = None
     advantage_file = None
     intrinsic_reward_file = None
     intrinsic_alignment_file = None
@@ -726,8 +707,10 @@ def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
     gc_mrl_metrics_file = None
     tensorboard_writer = None
     try:
+        if multitask:
+            envs.configure_tasks(args.maps, initial_maps)
         info = envs.get_env_info()
-        agent = Algorithm(
+        agent_kwargs = dict(
             action_num=info["n_actions"],
             n_agents=info["n_agents"],
             state_dim=info["obs_shape"],
@@ -735,6 +718,9 @@ def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
             episode_limit=info["episode_limit"],
             rollout_steps=args.rollout_steps,
         )
+        if multitask:
+            agent_kwargs.update(n_tasks=len(args.maps), task_maps=args.maps)
+        agent = Algorithm(**agent_kwargs)
         episode = 0
         env_steps = 0
         if args.resume:
@@ -746,11 +732,20 @@ def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
         csv_path = run_dir / "metrics.csv"
         rows: list[dict[str, float]] = []
         wins: deque[int] = deque(maxlen=args.window)
+        task_wins = [deque(maxlen=args.window) for _ in args.maps] if multitask else None
+        task_rows = [[] for _ in args.maps] if multitask else None
+        task_plot_rows = dict(zip(args.maps, task_rows)) if multitask else None
         best_win_rate = -1.0
         csv_file = csv_path.open("a", newline="", encoding="utf-8")
         csv_writer = csv.DictWriter(csv_file, fieldnames=METRIC_FIELDS)
         if csv_path.stat().st_size == 0:
             csv_writer.writeheader()
+        if multitask:
+            task_metrics_path = run_dir / "task_metrics.csv"
+            task_metrics_file = task_metrics_path.open("a", newline="", encoding="utf-8")
+            task_metrics_writer = csv.DictWriter(task_metrics_file, fieldnames=TASK_METRIC_FIELDS)
+            if task_metrics_path.stat().st_size == 0:
+                task_metrics_writer.writeheader()
         advantage_path = run_dir / "advantages.csv"
         advantage_rows = prepare_advantage_csv(advantage_path)
         advantage_file = advantage_path.open("a", newline="", encoding="utf-8")
@@ -790,7 +785,7 @@ def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
         )
         if manager_segment_path.stat().st_size == 0:
             manager_segment_writer.writeheader()
-        if args.algorithm == "gc_mrl":
+        if args.algorithm in {"gc_mrl", "gc_mrl_test"}:
             gc_mrl_metrics_path = run_dir / "gc_mrl_metrics.csv"
             gc_mrl_metric_rows = read_gc_mrl_metric_rows(gc_mrl_metrics_path)
             gc_mrl_metrics_file = gc_mrl_metrics_path.open(
@@ -809,12 +804,6 @@ def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
         alive = available[:, :, 1:].any(axis=-1)
         episode_returns = np.zeros(env_count, dtype=np.float64)
         episode_lengths = np.zeros(env_count, dtype=np.int64)
-        track_episode_advantages = args.algorithm == "feudal_haa2c"
-        active_episode_tokens = np.arange(env_count, dtype=np.int64)
-        next_episode_token = env_count
-        advantage_episode_tokens: list[np.ndarray] = []
-        episode_advantage_totals: dict[int, dict[str, float]] = {}
-        completed_advantage_metadata: dict[int, tuple[int, int]] = {}
 
         print(
             f"{args.algorithm} parallel rollout: {env_count} environments x "
@@ -840,11 +829,9 @@ def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
                 next_local_states=next_observations,
                 next_alive_masks=next_alive,
             )
-            if track_episode_advantages:
-                advantage_episode_tokens.append(active_episode_tokens.copy())
             env_steps += env_count
             if (
-                args.algorithm == "gc_mrl"
+                args.algorithm in {"gc_mrl", "gc_mrl_test"}
                 and agent.update_count > gc_mrl_last_logged_update
             ):
                 gc_mrl_row = gc_mrl_metrics_row(
@@ -901,7 +888,12 @@ def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
                 final_info = infos[env_id]
                 won = int(bool(final_info.get("battle_won", False)))
                 kills = int(final_info.get("dead_enemies", 0))
-                survivors = info["n_agents"] - int(final_info.get("dead_allies", 0))
+                task_id = envs.task_ids[env_id] if multitask else None
+                allied_count = (
+                    envs.task_infos[args.maps[task_id]]["n_agents"]
+                    if multitask else info["n_agents"]
+                )
+                survivors = allied_count - int(final_info.get("dead_allies", 0))
                 wins.append(won)
                 rolling_win_rate = float(np.mean(wins))
                 row = {
@@ -916,14 +908,28 @@ def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
                 }
                 rows.append(row)
                 csv_writer.writerow(row)
+                if multitask:
+                    task_wins[task_id].append(won)
+                    task_row = {
+                        **row,
+                        "rolling_win_rate": float(np.mean(task_wins[task_id])),
+                        "task_id": task_id,
+                        "map_name": args.maps[task_id],
+                    }
+                    task_rows[task_id].append(task_row)
+                    task_metrics_writer.writerow(task_row)
                 write_tensorboard_metrics(tensorboard_writer, row)
-                if track_episode_advantages:
-                    completed_advantage_metadata[int(active_episode_tokens[env_id])] = (
-                        episode,
-                        env_steps,
+                if multitask:
+                    tensorboard_writer.add_scalar(
+                        f"task/{args.maps[task_id]}/win_rate",
+                        task_row["rolling_win_rate"], env_steps,
+                    )
+                    tensorboard_writer.add_scalar(
+                        f"task/{args.maps[task_id]}/return", row["return"], env_steps,
                     )
                 print(
                     f"episode={episode:6d} env={env_id:2d} return={row['return']:9.3f} "
+                    f"{('map=' + args.maps[task_id] + ' ') if multitask else ''}"
                     f"steps={row['episode_steps']:3d} total_steps={env_steps:9d}/{args.total_steps} "
                     f"kills={kills:2d} survivors={survivors:2d} "
                     f"win_rate({args.window})={rolling_win_rate:.3f} "
@@ -932,8 +938,21 @@ def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
                 if episode % args.plot_every == 0:
                     plot_metrics(
                         rows, run_dir / "training_metrics.png", args.window, args.smoothing,
-                        advantage_rows,
+                        advantage_rows, task_plot_rows,
                     )
+                    if multitask:
+                        plot_task_performance(
+                            task_plot_rows,
+                            run_dir / "task_performance.png",
+                            args.smoothing,
+                            args.window,
+                        )
+                        for map_id, map_name in enumerate(args.maps):
+                            plot_metrics(
+                                task_rows[map_id],
+                                run_dir / f"training_metrics_{map_name}.png",
+                                args.window, args.smoothing,
+                            )
                     plot_intrinsic_rewards(
                         intrinsic_reward_rows,
                         run_dir / "intrinsic_reward_raw.png",
@@ -948,33 +967,37 @@ def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
                         run_dir / "manager_segments_env0_ema099.png",
                         args.smoothing,
                     )
-                    if args.algorithm == "gc_mrl":
+                    if args.algorithm in {"gc_mrl", "gc_mrl_test"}:
                         plot_gc_mrl_metrics(
                             gc_mrl_metric_rows,
                             run_dir / "gc_mrl_metrics_raw.png",
                             info["n_agents"],
                         )
                 if episode % args.checkpoint_every == 0:
-                    checkpoint(
+                    periodic_checkpoint(
                         agent,
                         episode,
                         env_steps,
                         run_dir / "checkpoints" / f"episode_{episode}.pt",
+                        args.checkpoint_keep_last,
                     )
-                if len(wins) == args.window and rolling_win_rate > best_win_rate:
-                    best_win_rate = rolling_win_rate
+                if multitask:
+                    ready_for_best = all(len(task_window) == args.window for task_window in task_wins)
+                    best_score = float(np.mean([np.mean(task_window) for task_window in task_wins])) if ready_for_best else -1.0
+                else:
+                    ready_for_best = len(wins) == args.window
+                    best_score = rolling_win_rate
+                if ready_for_best and best_score > best_win_rate:
+                    best_win_rate = best_score
                     checkpoint(
                         agent,
                         episode,
                         env_steps,
                         run_dir / "checkpoints" / "best_win_rate.pt",
-                        rolling_win_rate=rolling_win_rate,
+                        rolling_win_rate=best_score,
                     )
                 episode_returns[env_id] = 0.0
                 episode_lengths[env_id] = 0
-                if track_episode_advantages:
-                    active_episode_tokens[env_id] = next_episode_token
-                    next_episode_token += 1
             if done_indices:
                 reset_snapshots = envs.reset_at(done_indices)
                 for env_id, snapshot in reset_snapshots.items():
@@ -996,40 +1019,35 @@ def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
                 update_count = getattr(
                     agent, "update_count", getattr(agent, "worker_update_count", 0)
                 )
-                if track_episode_advantages:
-                    accumulate_episode_advantages(
-                        episode_advantage_totals,
-                        advantage_episode_tokens,
-                        agent.last_external_advantages,
-                        agent.last_intrinsic_advantages,
-                        agent.last_advantage_alive_masks,
-                        agent.intrinsic_coef,
+                update_advantages = advantage_row(agent, env_steps)
+                if update_advantages is not None:
+                    advantage_rows.append(update_advantages)
+                    advantage_writer.writerow(update_advantages)
+                    tensorboard_writer.add_scalar(
+                        "advantage/external_abs_mean",
+                        update_advantages["external_advantage_abs_mean"],
+                        env_steps,
                     )
-                    advantage_episode_tokens.clear()
-                    for episode_row in pop_completed_episode_advantage_rows(
-                        episode_advantage_totals, completed_advantage_metadata
-                    ):
-                        advantage_rows.append(episode_row)
-                        advantage_writer.writerow(episode_row)
-                        step = int(episode_row["environment_steps"])
-                        tensorboard_writer.add_scalar(
-                            "advantage/external_mean", episode_row["external_advantage_mean"], step
-                        )
-                        tensorboard_writer.add_scalar(
-                            "advantage/intrinsic_mean", episode_row["intrinsic_advantage_mean"], step
-                        )
-                        tensorboard_writer.add_scalar(
-                            "advantage/weighted_intrinsic_mean",
-                            episode_row["weighted_intrinsic_advantage_mean"], step,
-                        )
-                        tensorboard_writer.add_scalar(
-                            "advantage/raw_intrinsic_to_external_ratio",
-                            episode_row["intrinsic_to_external_raw_ratio"], step,
-                        )
-                        tensorboard_writer.add_scalar(
-                            "advantage/intrinsic_to_external_ratio",
-                            episode_row["intrinsic_to_external_advantage_ratio"], step,
-                        )
+                    tensorboard_writer.add_scalar(
+                        "advantage/intrinsic_abs_mean",
+                        update_advantages["intrinsic_advantage_abs_mean"],
+                        env_steps,
+                    )
+                    tensorboard_writer.add_scalar(
+                        "advantage/weighted_intrinsic_abs_mean",
+                        update_advantages["weighted_intrinsic_advantage_abs_mean"],
+                        env_steps,
+                    )
+                    tensorboard_writer.add_scalar(
+                        "advantage/raw_intrinsic_to_external_ratio",
+                        update_advantages["intrinsic_to_external_raw_ratio"],
+                        env_steps,
+                    )
+                    tensorboard_writer.add_scalar(
+                        "advantage/intrinsic_to_external_ratio",
+                        update_advantages["intrinsic_to_external_advantage_ratio"],
+                        env_steps,
+                    )
                 update_intrinsic_reward = intrinsic_reward_row(agent, env_steps)
                 if update_intrinsic_reward is not None:
                     intrinsic_reward_rows.append(update_intrinsic_reward)
@@ -1081,6 +1099,8 @@ def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
                     f"{clip_metrics}{intrinsic_metrics}"
                 )
             csv_file.flush()
+            if task_metrics_file is not None:
+                task_metrics_file.flush()
             advantage_file.flush()
             intrinsic_reward_file.flush()
             intrinsic_alignment_file.flush()
@@ -1088,47 +1108,32 @@ def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
             if gc_mrl_metrics_file is not None:
                 gc_mrl_metrics_file.flush()
 
+        worker_updates_before_finalization = getattr(agent, "worker_update_count", None)
         agent.finalize_training(
             next_global_state=global_states,
             next_local_state=observations,
             next_alive_mask=alive,
         )
-        if track_episode_advantages and advantage_episode_tokens:
-            accumulate_episode_advantages(
-                episode_advantage_totals,
-                advantage_episode_tokens,
-                agent.last_external_advantages,
-                agent.last_intrinsic_advantages,
-                agent.last_advantage_alive_masks,
-                agent.intrinsic_coef,
-            )
-            advantage_episode_tokens.clear()
-            for episode_row in pop_completed_episode_advantage_rows(
-                episode_advantage_totals, completed_advantage_metadata
-            ):
-                advantage_rows.append(episode_row)
-                advantage_writer.writerow(episode_row)
-                step = int(episode_row["environment_steps"])
-                tensorboard_writer.add_scalar(
-                    "advantage/external_mean", episode_row["external_advantage_mean"], step
-                )
-                tensorboard_writer.add_scalar(
-                    "advantage/intrinsic_mean", episode_row["intrinsic_advantage_mean"], step
-                )
-                tensorboard_writer.add_scalar(
-                    "advantage/weighted_intrinsic_mean",
-                    episode_row["weighted_intrinsic_advantage_mean"], step,
-                )
-                tensorboard_writer.add_scalar(
-                    "advantage/raw_intrinsic_to_external_ratio",
-                    episode_row["intrinsic_to_external_raw_ratio"], step,
-                )
-                tensorboard_writer.add_scalar(
-                    "advantage/intrinsic_to_external_ratio",
-                    episode_row["intrinsic_to_external_advantage_ratio"], step,
-                )
         if (
-            args.algorithm == "gc_mrl"
+            worker_updates_before_finalization is not None
+            and agent.worker_update_count > worker_updates_before_finalization
+        ):
+            final_advantages = advantage_row(agent, env_steps)
+            if final_advantages is not None:
+                advantage_rows.append(final_advantages)
+                advantage_writer.writerow(final_advantages)
+            final_intrinsic_reward = intrinsic_reward_row(agent, env_steps)
+            if final_intrinsic_reward is not None:
+                intrinsic_reward_rows.append(final_intrinsic_reward)
+                intrinsic_reward_writer.writerow(final_intrinsic_reward)
+            final_intrinsic_alignment = intrinsic_alignment_row(
+                agent, env_steps, info["n_agents"]
+            )
+            if final_intrinsic_alignment is not None:
+                intrinsic_alignment_rows.append(final_intrinsic_alignment)
+                intrinsic_alignment_writer.writerow(final_intrinsic_alignment)
+        if (
+            args.algorithm in {"gc_mrl", "gc_mrl_test"}
             and agent.update_count > gc_mrl_last_logged_update
         ):
             gc_mrl_row = gc_mrl_metrics_row(agent, env_steps, info["n_agents"])
@@ -1138,8 +1143,21 @@ def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
             gc_mrl_last_logged_update = int(agent.update_count)
         plot_metrics(
             rows, run_dir / "training_metrics.png", args.window, args.smoothing,
-            advantage_rows,
+            advantage_rows, task_plot_rows,
         )
+        if multitask:
+            plot_task_performance(
+                task_plot_rows,
+                run_dir / "task_performance.png",
+                args.smoothing,
+                args.window,
+            )
+            for map_id, map_name in enumerate(args.maps):
+                plot_metrics(
+                    task_rows[map_id],
+                    run_dir / f"training_metrics_{map_name}.png",
+                    args.window, args.smoothing,
+                )
         plot_intrinsic_rewards(
             intrinsic_reward_rows, run_dir / "intrinsic_reward_raw.png"
         )
@@ -1153,7 +1171,7 @@ def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
             run_dir / "manager_segments_env0_ema099.png",
             args.smoothing,
         )
-        if args.algorithm == "gc_mrl":
+        if args.algorithm in {"gc_mrl", "gc_mrl_test"}:
             plot_gc_mrl_metrics(
                 gc_mrl_metric_rows,
                 run_dir / "gc_mrl_metrics_raw.png",
@@ -1167,6 +1185,8 @@ def run_parallel_haa2c(args, run_dir: Path, Algorithm) -> None:
             tensorboard_writer.close()
         if csv_file is not None:
             csv_file.close()
+        if task_metrics_file is not None:
+            task_metrics_file.close()
         if advantage_file is not None:
             advantage_file.close()
         if intrinsic_reward_file is not None:
@@ -1194,6 +1214,8 @@ def run_parallel_independent(args, run_dir: Path, Algorithm) -> None:
         {
             "map_name": args.map,
             "seed": args.seed + rank * 1000,
+            "random_spawn": args.random_spawn,
+            "spawn_surround_probability": args.spawn_surround_probability,
             "difficulty": args.difficulty,
             "step_mul": args.step_mul,
             "reward_only_positive": True,
@@ -1299,7 +1321,7 @@ def run_parallel_independent(args, run_dir: Path, Algorithm) -> None:
                     plot_metrics(rows, run_dir / "training_metrics.png", args.window, args.smoothing)
                 if episode % args.checkpoint_every == 0:
                     for replica_id, replica in enumerate(agents):
-                        checkpoint(replica, episode, env_steps, run_dir / "checkpoints" / f"replica_{replica_id}_episode_{episode}.pt")
+                        periodic_checkpoint(replica, episode, env_steps, run_dir / "checkpoints" / f"replica_{replica_id}_episode_{episode}.pt", args.checkpoint_keep_last)
                 if len(wins) == args.window and rolling_win_rate > best_win_rate:
                     best_win_rate = rolling_win_rate
                     for replica_id, replica in enumerate(agents):
@@ -1341,6 +1363,15 @@ def run_parallel_independent(args, run_dir: Path, Algorithm) -> None:
 
 def main() -> None:
     args = parse_args()
+    if not 0 <= args.spawn_surround_probability <= 1:
+        raise ValueError("spawn_surround_probability must be between 0 and 1")
+    if args.checkpoint_keep_last < 1:
+        raise ValueError("checkpoint_keep_last must be at least 1")
+    if args.algorithm == "feudal_haa2cmt":
+        if len(args.maps) < 2 or len(set(args.maps)) != len(args.maps):
+            raise ValueError("feudal_haa2cMT requires at least two unique maps")
+        if args.n_rollout_threads < len(args.maps):
+            raise ValueError("n_rollout_threads must be at least the number of maps")
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
 
@@ -1348,20 +1379,25 @@ def main() -> None:
     run_dir = args.run_dir or (output_root / f"{datetime.now():%Y%m%d_%H%M%S}_{args.algorithm}")
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "checkpoints").mkdir(exist_ok=True)
-    (run_dir / "config.json").write_text(
-        json.dumps(vars(args), default=str, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
-
     Algorithm = load_algorithm_class(args.algorithm)
+    run_config = vars(args).copy()
+    if args.algorithm == "feudal_haa2c":
+        with open(Algorithm.CONFIG_PATH, encoding="utf-8") as config_file:
+            run_config["algorithm_config"] = yaml.safe_load(config_file)
+    (run_dir / "config.json").write_text(
+        json.dumps(run_config, default=str, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
     if args.n_rollout_threads > 1:
-        if args.algorithm in {"feudal", "gc_mrl", "haa2c", "feudal_haa2c"}:
+        if args.algorithm in {"mappo", "feudal", "gc_mrl", "gc_mrl_test", "haa2c", "feudal_haa2c", "feudal_haa2c_test", "feudal_haa2cmt"}:
             run_parallel_haa2c(args, run_dir, Algorithm)
         else:
             run_parallel_independent(args, run_dir, Algorithm)
         return
-    env = StarCraft2Env(
+    env = TrainingSC2Env(
         map_name=args.map,
         seed=args.seed,
+        random_spawn=args.random_spawn,
+        spawn_surround_probability=args.spawn_surround_probability,
         difficulty=args.difficulty,
         step_mul=args.step_mul,
         reward_only_positive=True,
@@ -1472,7 +1508,7 @@ def main() -> None:
                     rows, run_dir / "training_metrics.png", args.window, args.smoothing
                 )
             if episode % args.checkpoint_every == 0:
-                checkpoint(agent, episode, env_steps, run_dir / "checkpoints" / f"episode_{episode}.pt")
+                periodic_checkpoint(agent, episode, env_steps, run_dir / "checkpoints" / f"episode_{episode}.pt", args.checkpoint_keep_last)
             if len(wins) == args.window and rolling_win_rate > best_win_rate:
                 best_win_rate = rolling_win_rate
                 checkpoint(

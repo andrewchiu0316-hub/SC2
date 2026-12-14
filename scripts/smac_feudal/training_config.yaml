@@ -1,21 +1,29 @@
 # SMAC 訓練設定。修改後直接執行 run_train.ps1，不需要輸入其他參數。
 
-# 8m = 8 個 Marines 對 8 個 Marines
+# 單地圖演算法使用 map；multi-task 演算法使用 maps。
 map: 3s5z
+maps: [8m, 3s5z, 3s5z_vs_3s6z]
 
-# Algorithms: gc_mrl, feudal, feudal_test, feudal_haa2c, haa2c, qmix.
-algorithm: feudal_haa2c
+# Algorithms: gc_mrl, gc_mrl_test, feudal, feudal_test, feudal_haa2c, feudal_haa2c_test,
+# feudal_haa2cMT, haa2c, qmix.
+algorithm: feudal_haa2cMT
 
 # 總環境步數；達到後會在當前回合結束時停止
-total_steps: 4000000
+total_steps: 12000000
 
 # 隨機種子
 seed: 1
 
+# true：使用 SMACv2 風格的鏡射／包圍開局，保留 v1 地圖的兵種和數量。
+random_spawn: true
+# 包圍開局的機率（0 = 只用鏡射，1 = 只用包圍）。
+spawn_surround_probability: 0.5
+
 # 電腦對手難度（1～10）
 difficulty: 7
 
-# Use 10 parallel environments; SC2 instances are started one at a time below.
+# 10 environments are assigned maps in round-robin order (4/3/3 here).
+# They keep their map for the whole run; each rollout update mixes both maps.
 n_rollout_threads: 10
 rollout_steps: 200
 
@@ -38,6 +46,9 @@ chart_smoothing: 0.99
 
 # 每幾回合儲存一次模型
 checkpoint_every: 100
+# 每個 run（獨立 replica 各自）最多保留幾個定期 episode checkpoint。
+# best_win_rate.pt 和 final.pt 不受影響。
+checkpoint_keep_last: 2
 
 # 是否在訓練結束後儲存 replay
 save_replay: false

@@ -11,7 +11,6 @@ from module.Algorithm.base_algorithm import BaseAlgorithm
 from module.Algorithm.FeUdal_HAA2C.model.model import (
     FeudalManager,
     FeudalWorkerActor,
-    IntrinsicValueCritic,
 )
 from Tools import utils
 
@@ -19,11 +18,17 @@ from Tools import utils
 class Algorithm(BaseAlgorithm):
     """FeUdal hierarchy trained with HARL HAA2C-style worker updates."""
 
+    CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.yaml")
+
+    def _make_manager(self, state_dim, n_agents, hidden_dim, goal_dim):
+        return FeudalManager(state_dim, n_agents, hidden_dim, goal_dim)
+
+    def _make_worker(self, obs_dim, goal_dim, hidden_dim, n_actions):
+        return FeudalWorkerActor(obs_dim, goal_dim, hidden_dim, n_actions)
+
     def __init__(self, action_num: int, **kwargs):
         super().__init__()
-        self.cfg = utils.load_config(
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.yaml")
-        )
+        self.cfg = utils.load_config(self.CONFIG_PATH)
         self.args = SimpleNamespace(**self.cfg)
         self.action_num = int(action_num)
         self.n_agents = int(kwargs["n_agents"])
@@ -47,6 +52,11 @@ class Algorithm(BaseAlgorithm):
         self.huber_delta = float(self.cfg["huber_delta"])
         self.max_grad_norm = float(self.cfg["max_grad_norm"])
         self.fixed_order = bool(self.cfg.get("fixed_order", False))
+        self.worker_update_mode = str(
+            self.cfg.get("worker_update_mode", "sequential")
+        ).lower()
+        if self.worker_update_mode not in {"sequential", "synchronous"}:
+            raise ValueError("worker_update_mode must be sequential or synchronous")
         self.worker_ratio_clip = float(self.cfg.get("worker_ratio_clip", 0.2))
         if not 0.0 < self.worker_ratio_clip < 1.0:
             raise ValueError("worker_ratio_clip must be in the open interval (0, 1)")
@@ -57,14 +67,13 @@ class Algorithm(BaseAlgorithm):
             self.cfg["manager_value_loss_coef"]
         )
         self.intrinsic_coef = float(self.cfg["intrinsic_coef"])
-        self.intrinsic_critic_epoch = int(self.cfg["intrinsic_critic_epoch"])
         self.intrinsic_value_loss_coef = float(self.cfg["intrinsic_value_loss_coef"])
 
         worker_hidden_dim = int(self.cfg["worker_hidden_dim"])
         manager_hidden_dim = int(self.cfg["manager_hidden_dim"])
         self.goal_dim = worker_hidden_dim
 
-        self.manager = FeudalManager(
+        self.manager = self._make_manager(
             state_dim=self.global_state_dim,
             n_agents=self.n_agents,
             hidden_dim=manager_hidden_dim,
@@ -72,23 +81,11 @@ class Algorithm(BaseAlgorithm):
         ).to(self.device)
         self.workers = nn.ModuleList(
             [
-                FeudalWorkerActor(
+                self._make_worker(
                     obs_dim=self.obs_dim,
                     goal_dim=self.goal_dim,
                     hidden_dim=worker_hidden_dim,
                     n_actions=self.action_num,
-                )
-                for _ in range(self.n_agents)
-            ]
-        ).to(self.device)
-
-        self.intrinsic_critics = nn.ModuleList(
-            [
-                IntrinsicValueCritic(
-                    self.global_state_dim,
-                    self.obs_dim,
-                    self.goal_dim,
-                    int(self.cfg["intrinsic_hidden_dim"]),
                 )
                 for _ in range(self.n_agents)
             ]
@@ -108,15 +105,6 @@ class Algorithm(BaseAlgorithm):
             )
             for worker in self.workers
         ]
-        self.intrinsic_critic_optimizers = [
-            torch.optim.Adam(
-                critic.parameters(),
-                lr=float(self.cfg["intrinsic_learning_rate"]),
-                eps=optimizer_eps,
-            )
-            for critic in self.intrinsic_critics
-        ]
-
         self.manager_hidden = None
         self.worker_hidden = None
         self.manager_segment_start_hidden = None
@@ -163,9 +151,6 @@ class Algorithm(BaseAlgorithm):
         self.last_worker_mean_abs_weighted_intrinsic_advantage = 0.0
         self.last_worker_raw_intrinsic_to_external_advantage_ratio = 0.0
         self.last_worker_intrinsic_to_external_advantage_ratio = 0.0
-        self.last_external_advantages = None
-        self.last_intrinsic_advantages = None
-        self.last_advantage_alive_masks = None
         self.worker_update_count = 0
         self.manager_update_count = 0
         self.just_updated = False
@@ -175,34 +160,29 @@ class Algorithm(BaseAlgorithm):
     def _detach_hidden(hidden):
         return tuple(part.detach().clone() for part in hidden)
 
-    def _intrinsic_values(self, states, observations, goals, goal_remaining):
-        remaining_fraction = goal_remaining.to(states.dtype) / self.manager_c_steps
-        return torch.stack(
-            [
-                critic(
-                    states,
-                    observations[..., agent_id, :],
-                    goals[..., agent_id, :],
-                    remaining_fraction,
-                )
-                for agent_id, critic in enumerate(self.intrinsic_critics)
-            ],
-            dim=-1,
-        )
+    def _intrinsic_values(self, observations, goals, hidden_states):
+        """Peek at next-step worker values without advancing live LSTM state."""
+        batch_mode = observations.ndim == 3
+        values = []
+        for agent_id, worker in enumerate(self.workers):
+            obs = observations[..., agent_id, :]
+            goal = goals[..., agent_id, :]
+            if not batch_mode:
+                obs = obs.unsqueeze(0)
+                goal = goal.unsqueeze(0)
+            _, value, _ = worker.forward_with_value(
+                obs.unsqueeze(0), goal.unsqueeze(0),
+                self._detach_hidden(hidden_states[agent_id]),
+            )
+            values.append(value[0, 0] if not batch_mode else value[0])
+        return torch.stack(values, dim=-1)
 
     def _compute_intrinsic_rewards(
         self, observations, next_observations, goals, alive, next_alive
     ):
-        """Return goal-segment pre-FiLM alignment and its valid-worker mask.
-
-        ``observations`` is the observation when a manager goal was issued and
-        ``next_observations`` is the observation at that goal segment's end.
-        A worker that dies during the segment has no reliable end observation,
-        so its segment reward is kept at zero.
-        """
+        """Freeze one-step pre-FiLM latent-direction rewards before updates."""
         with torch.no_grad():
             rewards = []
-            valid_masks = []
             for agent_id, worker in enumerate(self.workers):
                 z_t = worker.state_encoder(observations[..., agent_id, :])
                 z_next = worker.state_encoder(next_observations[..., agent_id, :])
@@ -216,64 +196,30 @@ class Algorithm(BaseAlgorithm):
                     & (displacement.norm(dim=-1) > 1e-8)
                 )
                 rewards.append(reward.masked_fill(~valid, 0.0))
-                valid_masks.append(valid)
-            return torch.stack(rewards, dim=-1), torch.stack(valid_masks, dim=-1)
+            return torch.stack(rewards, dim=-1)
 
     def _intrinsic_transition(self, cache, next_states, next_obs, next_alive, done):
         with torch.no_grad():
-            # The reward is assigned only when this goal segment finishes.
-            # Keeping intermediate steps at zero lets intrinsic GAE propagate
-            # the segment-end result backwards without counting it C times.
-            rewards = torch.zeros_like(cache["alive"])
+            rewards = self._compute_intrinsic_rewards(
+                cache["obs"], next_obs, cache["goal"], cache["alive"], next_alive
+            )
             intrinsic_done = (
                 (done > 0.5).unsqueeze(-1)
                 | (cache["goal_remaining"] <= 1).unsqueeze(-1)
                 | (cache["alive"] <= 0)
                 | (next_alive <= 0)
             )
+            hidden_states = (
+                self.parallel_worker_hidden if self.parallel_mode else self.worker_hidden
+            )
             next_values = self._intrinsic_values(
-                next_states,
-                next_obs,
-                cache["goal"],
-                (cache["goal_remaining"] - 1).clamp_min(0),
+                next_obs, cache["goal"], hidden_states
             ).masked_fill(intrinsic_done, 0.0)
         return {
             "intrinsic_reward": rewards,
-            "intrinsic_reward_valid": torch.zeros_like(rewards),
             "intrinsic_done": intrinsic_done.float(),
             "next_intrinsic_value": next_values,
         }
-
-    def _assign_segment_intrinsic_reward(
-        self, first_transition, last_transition, env_id=None
-    ):
-        """Write one C-step reward to a segment's final worker transition."""
-        if env_id is None:
-            start_observations = first_transition["obs"]
-            start_goals = first_transition["goal"]
-            start_alive = first_transition["alive"]
-            end_observations = last_transition["next_obs"]
-            end_alive = last_transition["next_alive"]
-        else:
-            start_observations = first_transition["obs"]
-            start_goals = first_transition["goal"]
-            start_alive = first_transition["alive"]
-            end_observations = last_transition["next_obs"][env_id]
-            end_alive = last_transition["next_alive"][env_id]
-
-        rewards, valid = self._compute_intrinsic_rewards(
-            start_observations,
-            end_observations,
-            start_goals,
-            start_alive,
-            end_alive,
-        )
-        if env_id is None:
-            last_transition["intrinsic_reward"] = rewards.detach().clone()
-            last_transition["intrinsic_reward_valid"] = valid.float().detach().clone()
-        else:
-            last_transition["intrinsic_reward"][env_id] = rewards.detach()
-            last_transition["intrinsic_reward_valid"][env_id] = valid.float().detach()
 
     def _manager_bootstrap(self, next_states, hidden, done):
         """Peek at next-step values without advancing the live recurrent state."""
@@ -328,8 +274,6 @@ class Algorithm(BaseAlgorithm):
             "done": bool(done),
             "alive": cache["alive"].detach().clone(),
             "available_actions": cache["available_actions"].detach().clone(),
-            "next_obs": next_local_state.detach().clone(),
-            "next_alive": next_alive.detach().clone(),
         }
         transition.update(self._intrinsic_transition(
             cache,
@@ -349,6 +293,7 @@ class Algorithm(BaseAlgorithm):
         actions,
         available_actions,
         done,
+        include_value=False,
     ):
         worker = self.workers[agent_id]
         hidden = self._detach_hidden(
@@ -361,26 +306,29 @@ class Algorithm(BaseAlgorithm):
         )
         chunk_ends = chunk_starts[1:] + [len(observations)]
         logits_chunks = []
+        value_chunks = []
         for chunk_id, (start, end) in enumerate(
             zip(chunk_starts, chunk_ends)
         ):
             if chunk_id > 0:
                 hidden = worker.init_hidden(1, self.device)
-            chunk_logits, hidden = worker(
-                observations[start:end, agent_id].unsqueeze(1),
-                goals[start:end, agent_id].unsqueeze(1),
+            chunk_logits, chunk_values, hidden = worker.forward_with_value(
+                observations[start:end, agent_id].detach().unsqueeze(1),
+                goals[start:end, agent_id].detach().unsqueeze(1),
                 hidden,
             )
             logits_chunks.append(chunk_logits[:, 0])
+            value_chunks.append(chunk_values[:, 0])
         logits = torch.cat(logits_chunks, dim=0)
         logits = logits.masked_fill(
             ~available_actions[:, agent_id], -1e10
         )
         distribution = torch.distributions.Categorical(logits=logits)
-        return (
+        result = (
             distribution.log_prob(actions[:, agent_id]),
             distribution.entropy(),
         )
+        return (*result, torch.cat(value_chunks)) if include_value else result
 
     def _huber_loss(self, error):
         absolute = error.abs()
@@ -419,9 +367,6 @@ class Algorithm(BaseAlgorithm):
 
     def _intrinsic_rollout(self, alive):
         rewards = torch.stack([item["intrinsic_reward"] for item in self.worker_buffer])
-        reward_valid = torch.stack(
-            [item["intrinsic_reward_valid"] for item in self.worker_buffer]
-        )
         old_values = torch.stack([item["old_intrinsic_value"] for item in self.worker_buffer])
         done = torch.stack([item["intrinsic_done"] for item in self.worker_buffer])
         remaining = torch.stack([item["goal_remaining"] for item in self.worker_buffer])
@@ -429,13 +374,12 @@ class Algorithm(BaseAlgorithm):
             rewards, old_values, done, self.worker_buffer[-1]["next_intrinsic_value"]
         )
         sample_dims = tuple(range(rewards.ndim - 1))
-        valid = reward_valid * alive
-        per_agent = (rewards * valid).sum(dim=sample_dims) / valid.sum(
+        per_agent = (rewards * alive).sum(dim=sample_dims) / alive.sum(
             dim=sample_dims
         ).clamp_min(1.0)
         self.last_per_agent_intrinsic_reward = per_agent.cpu().tolist()
         self.last_worker_mean_intrinsic_reward = float(
-            ((rewards * valid).sum() / valid.sum().clamp_min(1.0)).item()
+            ((rewards * alive).sum() / alive.sum().clamp_min(1.0)).item()
         )
         return remaining, old_values, advantages, returns
 
@@ -449,12 +393,6 @@ class Algorithm(BaseAlgorithm):
     ):
         """Record raw GAE means for the advantage chart before actor normalization."""
         with torch.no_grad():
-            # The trainer groups these fixed rollout values by the episode that
-            # produced each environment transition, rather than averaging whole
-            # rollouts that can contain many unrelated episodes.
-            self.last_external_advantages = external_advantages.detach().clone()
-            self.last_intrinsic_advantages = intrinsic_advantages.detach().clone()
-            self.last_advantage_alive_masks = alive.detach().clone()
             self.last_worker_mean_external_advantage = float(
                 external_advantages.mean().item()
             )
@@ -510,9 +448,11 @@ class Algorithm(BaseAlgorithm):
         intrinsic_advantages,
         alive,
         done,
+        old_intrinsic_values=None,
+        intrinsic_returns=None,
     ):
         factor = torch.ones(len(observations), device=self.device)
-        if self.fixed_order:
+        if self.worker_update_mode == "synchronous" or self.fixed_order:
             order = list(range(self.n_agents))
         else:
             order = torch.randperm(self.n_agents).cpu().tolist()
@@ -521,6 +461,7 @@ class Algorithm(BaseAlgorithm):
         policy_losses = [0.0] * self.n_agents
         ratios = [1.0] * self.n_agents
         clip_fractions = [0.0] * self.n_agents
+        value_losses = [0.0] * self.n_agents
 
         for agent_id in order:
             active = alive[:, agent_id]
@@ -543,14 +484,16 @@ class Algorithm(BaseAlgorithm):
             )
 
             for _ in range(self.a2c_epoch):
-                log_prob, entropy = self._evaluate_actor(
+                evaluation = self._evaluate_actor(
                     agent_id,
                     observations,
                     goals,
                     actions,
                     available_actions,
                     done,
+                    *([True] if old_intrinsic_values is not None else []),
                 )
+                log_prob, entropy = evaluation[:2]
                 importance_ratio = torch.exp(
                     log_prob - old_log_probs[:, agent_id]
                 )
@@ -568,6 +511,15 @@ class Algorithm(BaseAlgorithm):
                 ).sum() / active_count
                 entropy_mean = (entropy * active).sum() / active_count
                 actor_loss = policy_loss - self.entropy_coef * entropy_mean
+                if old_intrinsic_values is not None:
+                    value = evaluation[2]
+                    elements = self._value_loss_elements(
+                        value,
+                        old_intrinsic_values[:, agent_id],
+                        intrinsic_returns[:, agent_id],
+                    )
+                    value_loss = (elements * active).sum() / active_count
+                    actor_loss = actor_loss + self.intrinsic_value_loss_coef * value_loss
 
                 optimizer = self.worker_optimizers[agent_id]
                 optimizer.zero_grad()
@@ -576,6 +528,8 @@ class Algorithm(BaseAlgorithm):
                     self.workers[agent_id].parameters(), self.max_grad_norm
                 )
                 optimizer.step()
+                if old_intrinsic_values is not None:
+                    value_losses[agent_id] = float(value_loss.item())
 
             with torch.no_grad():
                 after_log_prob, _ = self._evaluate_actor(
@@ -590,7 +544,8 @@ class Algorithm(BaseAlgorithm):
                 update_ratio = torch.where(
                     active > 0, update_ratio, torch.ones_like(update_ratio)
                 )
-                factor = factor * update_ratio
+                if self.worker_update_mode == "sequential":
+                    factor = factor * update_ratio
                 ratios[agent_id] = float(update_ratio[active > 0].mean().item())
                 policy_losses[agent_id] = float(policy_loss.item())
                 clip_fractions[agent_id] = float(clip_fraction.item())
@@ -607,6 +562,7 @@ class Algorithm(BaseAlgorithm):
         self.last_loss_worker = (
             float(np.mean(valid_losses)) if valid_losses else 0.0
         )
+        self._record_intrinsic_value_losses(value_losses, alive)
 
     def _value_loss_elements(self, values, old_values, returns):
         original_loss = self._huber_loss(returns.detach() - values)
@@ -618,38 +574,10 @@ class Algorithm(BaseAlgorithm):
         clipped_loss = self._huber_loss(returns.detach() - clipped_values)
         return torch.maximum(original_loss, clipped_loss)
 
-    def _train_intrinsic_critics(
-        self, states, observations, goals, remaining, old_values, returns, alive
-    ):
-        losses = [0.0] * self.n_agents
-        remaining_fraction = remaining.to(states.dtype) / self.manager_c_steps
-        for agent_id, critic in enumerate(self.intrinsic_critics):
-            active = alive[..., agent_id]
-            active_count = active.sum()
-            if active_count <= 0:
-                continue
-            for _ in range(self.intrinsic_critic_epoch):
-                values = critic(
-                    states.detach(),
-                    observations[..., agent_id, :].detach(),
-                    goals[..., agent_id, :].detach(),
-                    remaining_fraction,
-                )
-                elements = self._value_loss_elements(
-                    values, old_values[..., agent_id], returns[..., agent_id]
-                )
-                value_loss = (elements * active).sum() / active_count
-                optimizer = self.intrinsic_critic_optimizers[agent_id]
-                optimizer.zero_grad()
-                (self.intrinsic_value_loss_coef * value_loss).backward()
-                nn.utils.clip_grad_norm_(critic.parameters(), self.max_grad_norm)
-                optimizer.step()
-            losses[agent_id] = float(value_loss.item())
+    def _record_intrinsic_value_losses(self, losses, alive):
         self.last_per_agent_intrinsic_critic_loss = losses
-        valid_losses = [
-            losses[i] for i in range(self.n_agents) if alive[..., i].sum() > 0
-        ]
-        self.last_intrinsic_critic_loss = float(np.mean(valid_losses)) if valid_losses else 0.0
+        valid = [losses[i] for i in range(self.n_agents) if alive[..., i].sum() > 0]
+        self.last_intrinsic_critic_loss = float(np.mean(valid)) if valid else 0.0
 
     def _train_manager_value(
         self, global_states, old_values, returns, done, initial_hidden
@@ -804,29 +732,33 @@ class Algorithm(BaseAlgorithm):
         actions,
         available_actions,
         done,
+        include_value=False,
     ):
         worker = self.workers[agent_id]
         hidden = self._detach_hidden(
             self.parallel_worker_rollout_start_hidden[agent_id]
         )
         logits = []
+        values = []
         for step in range(len(observations)):
-            step_logits, hidden = worker(
-                observations[step, :, agent_id].unsqueeze(0),
-                goals[step, :, agent_id].unsqueeze(0),
+            step_logits, step_values, hidden = worker.forward_with_value(
+                observations[step, :, agent_id].detach().unsqueeze(0),
+                goals[step, :, agent_id].detach().unsqueeze(0),
                 hidden,
             )
             logits.append(step_logits[0])
+            values.append(step_values[0])
             keep = (1.0 - done[step]).view(1, -1, 1)
             hidden = (hidden[0] * keep, hidden[1] * keep)
         logits = torch.stack(logits).masked_fill(
             ~available_actions[:, :, agent_id], -1e10
         )
         distribution = torch.distributions.Categorical(logits=logits)
-        return (
+        result = (
             distribution.log_prob(actions[:, :, agent_id]),
             distribution.entropy(),
         )
+        return (*result, torch.stack(values)) if include_value else result
 
     def _train_workers_parallel(
         self,
@@ -839,16 +771,19 @@ class Algorithm(BaseAlgorithm):
         intrinsic_advantages,
         alive,
         done,
+        old_intrinsic_values=None,
+        intrinsic_returns=None,
     ):
         factor = torch.ones_like(advantages)
         order = (
             list(range(self.n_agents))
-            if self.fixed_order
+            if self.worker_update_mode == "synchronous" or self.fixed_order
             else torch.randperm(self.n_agents).cpu().tolist()
         )
         losses = [0.0] * self.n_agents
         ratios = [1.0] * self.n_agents
         clip_fractions = [0.0] * self.n_agents
+        value_losses = [0.0] * self.n_agents
         for agent_id in order:
             active = alive[:, :, agent_id]
             active_count = active.sum()
@@ -867,14 +802,16 @@ class Algorithm(BaseAlgorithm):
                 advantages, intrinsic_advantages[:, :, agent_id], active
             )
             for _ in range(self.a2c_epoch):
-                log_prob, entropy = self._evaluate_actor_parallel(
+                evaluation = self._evaluate_actor_parallel(
                     agent_id,
                     observations,
                     goals,
                     actions,
                     available_actions,
                     done,
+                    *([True] if old_intrinsic_values is not None else []),
                 )
+                log_prob, entropy = evaluation[:2]
                 importance_ratio = torch.exp(
                     log_prob - old_log_probs[:, :, agent_id]
                 )
@@ -892,6 +829,15 @@ class Algorithm(BaseAlgorithm):
                 ).sum() / active_count
                 entropy_mean = (entropy * active).sum() / active_count
                 actor_loss = policy_loss - self.entropy_coef * entropy_mean
+                if old_intrinsic_values is not None:
+                    value = evaluation[2]
+                    elements = self._value_loss_elements(
+                        value,
+                        old_intrinsic_values[:, :, agent_id],
+                        intrinsic_returns[:, :, agent_id],
+                    )
+                    value_loss = (elements * active).sum() / active_count
+                    actor_loss = actor_loss + self.intrinsic_value_loss_coef * value_loss
                 optimizer = self.worker_optimizers[agent_id]
                 optimizer.zero_grad()
                 actor_loss.backward()
@@ -899,6 +845,8 @@ class Algorithm(BaseAlgorithm):
                     self.workers[agent_id].parameters(), self.max_grad_norm
                 )
                 optimizer.step()
+                if old_intrinsic_values is not None:
+                    value_losses[agent_id] = float(value_loss.item())
             with torch.no_grad():
                 after_log_prob, _ = self._evaluate_actor_parallel(
                     agent_id,
@@ -912,7 +860,8 @@ class Algorithm(BaseAlgorithm):
                 update_ratio = torch.where(
                     active > 0, update_ratio, torch.ones_like(update_ratio)
                 )
-                factor.mul_(update_ratio)
+                if self.worker_update_mode == "sequential":
+                    factor.mul_(update_ratio)
                 losses[agent_id] = float(policy_loss.item())
                 ratios[agent_id] = float(update_ratio[active > 0].mean().item())
                 clip_fractions[agent_id] = float(clip_fraction.item())
@@ -927,6 +876,7 @@ class Algorithm(BaseAlgorithm):
             if alive[:, :, index].sum() > 0
         ]
         self.last_loss_worker = float(np.mean(valid_losses)) if valid_losses else 0.0
+        self._record_intrinsic_value_losses(value_losses, alive)
 
     def _train_manager_segments(self, segments):
         if not segments:
@@ -1046,6 +996,8 @@ class Algorithm(BaseAlgorithm):
             intrinsic_advantages,
             alive,
             done,
+            old_intrinsic_values,
+            intrinsic_returns,
         )
         self._train_manager_value(
             global_states,
@@ -1053,10 +1005,6 @@ class Algorithm(BaseAlgorithm):
             returns,
             done,
             self.parallel_manager_rollout_start_hidden,
-        )
-        self._train_intrinsic_critics(
-            global_states, observations, goals, remaining,
-            old_intrinsic_values, intrinsic_returns, alive,
         )
         self.last_worker_mean_reward = float(rewards.mean().item())
         self.worker_buffer = []
@@ -1147,6 +1095,8 @@ class Algorithm(BaseAlgorithm):
             intrinsic_advantages,
             alive,
             done,
+            old_intrinsic_values,
+            intrinsic_returns,
         )
         self._train_manager_value(
             global_states.unsqueeze(1),
@@ -1154,10 +1104,6 @@ class Algorithm(BaseAlgorithm):
             returns.unsqueeze(1),
             done.unsqueeze(1),
             self.manager_rollout_start_hidden,
-        )
-        self._train_intrinsic_critics(
-            global_states, observations, goals, remaining,
-            old_intrinsic_values, intrinsic_returns, alive,
         )
 
         self.last_worker_mean_reward = float(external_rewards.mean().item())
@@ -1179,10 +1125,6 @@ class Algorithm(BaseAlgorithm):
     ):
         if not self.manager_buffer:
             return None
-
-        self._assign_segment_intrinsic_reward(
-            self.manager_buffer[0], self.manager_buffer[-1]
-        )
 
         global_states = torch.stack(
             [transition["state"] for transition in self.manager_buffer]
@@ -1272,21 +1214,18 @@ class Algorithm(BaseAlgorithm):
             len(self.manager_buffer) >= self.manager_c_steps
             or (done and self.manager_buffer)
         )
-        if manager_update_due:
-            with torch.enable_grad():
-                self._update_manager(
-                    next_global_state=state,
-                    next_local_state=observations,
-                )
-        # A simultaneous boundary must first write the segment reward into the
-        # shared worker buffer; otherwise its final segment would be omitted
-        # from this worker update.
         if worker_update_due:
             with torch.enable_grad():
                 self.train(
                     next_global_state=state,
                     next_local_state=observations,
                     next_alive_mask=alive,
+                )
+        if manager_update_due:
+            with torch.enable_grad():
+                self._update_manager(
+                    next_global_state=state,
+                    next_local_state=observations,
                 )
 
         if done:
@@ -1323,12 +1262,10 @@ class Algorithm(BaseAlgorithm):
         )
         actions = []
         log_probs = []
+        intrinsic_values = []
         with torch.no_grad():
-            old_intrinsic_values = self._intrinsic_values(
-                state, observations, self.current_goal, goal_remaining
-            ).masked_fill(alive <= 0, 0.0)
             for agent_id, worker in enumerate(self.workers):
-                logits, new_hidden = worker(
+                logits, value, new_hidden = worker.forward_with_value(
                     observations[agent_id].view(1, 1, -1),
                     self.current_goal[agent_id].view(1, 1, -1),
                     self.worker_hidden[agent_id],
@@ -1343,6 +1280,7 @@ class Algorithm(BaseAlgorithm):
                 action = distribution.sample()
                 actions.append(action)
                 log_probs.append(distribution.log_prob(action))
+                intrinsic_values.append(value[0, 0])
 
         action_tensor = torch.stack(actions)
         old_log_prob_tensor = torch.stack(log_probs)
@@ -1353,7 +1291,7 @@ class Algorithm(BaseAlgorithm):
             "actions": action_tensor,
             "old_log_probs": old_log_prob_tensor,
             "old_value": old_value,
-            "old_intrinsic_value": old_intrinsic_values,
+            "old_intrinsic_value": torch.stack(intrinsic_values).masked_fill(alive <= 0, 0.0),
             "goal_remaining": goal_remaining,
             "alive": alive,
             "available_actions": available,
@@ -1419,25 +1357,20 @@ class Algorithm(BaseAlgorithm):
                 self.parallel_segments[env_id] = {
                     "states": [],
                     "obs": observations[env_id].detach().clone(),
-                    "goal": self.parallel_current_goal[env_id].detach().clone(),
                     "alive": alive[env_id].detach().clone(),
                     "hidden": (
                         hidden_before[0][:, env_id : env_id + 1].detach().clone(),
                         hidden_before[1][:, env_id : env_id + 1].detach().clone(),
                     ),
                     "rewards": [],
-                    "worker_transition_indices": [],
                 }
 
         actions = []
         log_probs = []
+        intrinsic_values = []
         with torch.no_grad():
-            old_intrinsic_values = self._intrinsic_values(
-                states, observations, self.parallel_current_goal,
-                self.parallel_goal_remaining,
-            ).masked_fill(alive <= 0, 0.0)
             for agent_id, worker in enumerate(self.workers):
-                logits, hidden = worker(
+                logits, value, hidden = worker.forward_with_value(
                     observations[:, agent_id].unsqueeze(0),
                     self.parallel_current_goal[:, agent_id].unsqueeze(0),
                     self.parallel_worker_hidden[agent_id],
@@ -1454,6 +1387,7 @@ class Algorithm(BaseAlgorithm):
                 )
                 actions.append(action)
                 log_probs.append(distribution.log_prob(action))
+                intrinsic_values.append(value[0])
         action_tensor = torch.stack(actions, dim=1)
         self._parallel_step_cache = {
             "obs": observations,
@@ -1462,7 +1396,7 @@ class Algorithm(BaseAlgorithm):
             "actions": action_tensor,
             "old_log_probs": torch.stack(log_probs, dim=1),
             "old_value": old_values,
-            "old_intrinsic_value": old_intrinsic_values,
+            "old_intrinsic_value": torch.stack(intrinsic_values, dim=1).masked_fill(alive <= 0, 0.0),
             "goal_remaining": self.parallel_goal_remaining.detach().clone(),
             "alive": alive,
             "available_actions": available,
@@ -1525,31 +1459,17 @@ class Algorithm(BaseAlgorithm):
                 "external_reward": rewards_tensor.detach().clone(),
                 "done": done_tensor.detach().clone(),
                 "next_value": next_values.detach().clone(),
-                "next_obs": next_observations.detach().clone(),
-                "next_alive": next_alive.detach().clone(),
             }
             | intrinsic_transition
         )
-        worker_transition_index = len(self.worker_buffer) - 1
         completed_segments = []
         for env_id in range(self.parallel_env_count):
             segment = self.parallel_segments[env_id]
             segment["states"].append(cache["state"][env_id].detach().clone())
             segment["rewards"].append(rewards_tensor[env_id].detach().clone())
-            segment["worker_transition_indices"].append(worker_transition_index)
             self.parallel_goal_remaining[env_id] -= 1
             terminal = bool(done_tensor[env_id].item() > 0.5)
             if terminal or self.parallel_goal_remaining[env_id] <= 0:
-                final_transition = self.worker_buffer[worker_transition_index]
-                self._assign_segment_intrinsic_reward(
-                    {
-                        "obs": segment["obs"],
-                        "goal": segment["goal"],
-                        "alive": segment["alive"],
-                    },
-                    final_transition,
-                    env_id,
-                )
                 segment["next_state"] = next_states[env_id].detach().clone()
                 segment["next_obs"] = next_observations[env_id].detach().clone()
                 segment["done"] = terminal
@@ -1602,18 +1522,6 @@ class Algorithm(BaseAlgorithm):
             segments = []
             for env_id, segment in enumerate(self.parallel_segments):
                 if segment is not None and segment["rewards"]:
-                    final_transition = self.worker_buffer[
-                        segment["worker_transition_indices"][-1]
-                    ]
-                    self._assign_segment_intrinsic_reward(
-                        {
-                            "obs": segment["obs"],
-                            "goal": segment["goal"],
-                            "alive": segment["alive"],
-                        },
-                        final_transition,
-                        env_id,
-                    )
                     segment["next_state"] = next_states[env_id].detach().clone()
                     segment["next_obs"] = next_observations[env_id].detach().clone()
                     segment["done"] = False
@@ -1652,11 +1560,9 @@ class Algorithm(BaseAlgorithm):
     def save_model(self, checkpoint):
         checkpoint["manager"] = self.manager.state_dict()
         checkpoint["workers"] = self.workers.state_dict()
-        checkpoint["intrinsic_critics"] = self.intrinsic_critics.state_dict()
-        checkpoint["intrinsic_critic_optimizers"] = [
-            optimizer.state_dict() for optimizer in self.intrinsic_critic_optimizers
-        ]
-        # Legacy checkpoints may still contain the removed worker critic.
+        # Legacy checkpoints may still contain independent intrinsic critics.
+        checkpoint.pop("intrinsic_critics", None)
+        checkpoint.pop("intrinsic_critic_optimizers", None)
         checkpoint.pop("critic", None)
         checkpoint.pop("critic_optimizer", None)
         checkpoint["manager_optimizer"] = self.manager_optimizer.state_dict()
@@ -1669,19 +1575,16 @@ class Algorithm(BaseAlgorithm):
 
     def load_model(self, checkpoint):
         self.manager.load_state_dict(checkpoint["manager"])
-        self.workers.load_state_dict(checkpoint["workers"])
-        if "intrinsic_critics" in checkpoint:
-            self.intrinsic_critics.load_state_dict(checkpoint["intrinsic_critics"])
-            if "intrinsic_critic_optimizers" in checkpoint:
-                states = checkpoint["intrinsic_critic_optimizers"]
-                if len(states) != self.n_agents:
-                    raise ValueError("Intrinsic optimizer count does not match n_agents")
-                for optimizer, state in zip(self.intrinsic_critic_optimizers, states):
-                    optimizer.load_state_dict(state)
-        else:
+        missing, unexpected = self.workers.load_state_dict(
+            checkpoint["workers"], strict=False
+        )
+        if unexpected or any("intrinsic_value_head" not in key for key in missing):
+            raise ValueError(f"Incompatible worker checkpoint: {missing}, {unexpected}")
+        if missing:
             warnings.warn(
-                "Checkpoint has no intrinsic critics; keeping the initialized "
-                "intrinsic critics and optimizers.",
+                "Checkpoint predates worker intrinsic value heads; initialized new "
+                "value heads and optimizer states. Previous intrinsic critic weights "
+                "cannot be transferred to the LSTM heads.",
                 RuntimeWarning,
                 stacklevel=2,
             )
@@ -1693,7 +1596,8 @@ class Algorithm(BaseAlgorithm):
             for optimizer, state in zip(
                 self.worker_optimizers, checkpoint["worker_optimizers"]
             ):
-                optimizer.load_state_dict(state)
+                if not missing:
+                    optimizer.load_state_dict(state)
         self.worker_update_count = int(
             checkpoint.get("worker_update_count", 0)
         )

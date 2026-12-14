@@ -58,7 +58,7 @@ class FeudalManager(nn.Module):
 
 
 class FeudalWorkerActor(nn.Module):
-    """Independent FeUdal worker actor: local state -> FiLM(goal) -> LSTM."""
+    """Independent worker with action and intrinsic value heads after its LSTM."""
 
     def __init__(
         self,
@@ -80,6 +80,7 @@ class FeudalWorkerActor(nn.Module):
         self.film = FiLMLayer(goal_dim, hidden_dim)
         self.rnn = nn.LSTM(hidden_dim, hidden_dim)
         self.action_head = nn.Linear(hidden_dim, n_actions)
+        self.intrinsic_value_head = nn.Linear(hidden_dim, 1)
 
     def init_hidden(self, batch_size: int, device: torch.device):
         hidden = torch.zeros(1, batch_size, self.hidden_dim, device=device)
@@ -87,30 +88,17 @@ class FeudalWorkerActor(nn.Module):
         return hidden, cell
 
     def forward(self, observation_sequence, goal_sequence, hidden):
+        logits, _, new_hidden = self.forward_with_value(
+            observation_sequence, goal_sequence, hidden
+        )
+        return logits, new_hidden
+
+    def forward_with_value(self, observation_sequence, goal_sequence, hidden):
         features = self.state_encoder(observation_sequence)
         modulated = F.relu(self.film(features, goal_sequence))
         output, new_hidden = self.rnn(modulated, hidden)
-        return self.action_head(output), new_hidden
-
-
-class IntrinsicValueCritic(nn.Module):
-    """One worker's remaining-goal return; independent of its actor encoder."""
-
-    def __init__(self, state_dim, obs_dim, goal_dim, hidden_dim):
-        super().__init__()
-        self.network = nn.Sequential(
-            nn.Linear(state_dim + obs_dim + goal_dim + 1, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, 1),
+        return (
+            self.action_head(output),
+            self.intrinsic_value_head(output).squeeze(-1),
+            new_hidden,
         )
-
-    def forward(self, global_state, observation, goal, remaining_fraction):
-        inputs = torch.cat(
-            (global_state, observation, goal, remaining_fraction.unsqueeze(-1)),
-            dim=-1,
-        )
-        return self.network(inputs).squeeze(-1)

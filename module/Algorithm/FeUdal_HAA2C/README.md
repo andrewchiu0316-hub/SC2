@@ -9,10 +9,11 @@ Core HAA2C behavior retained here:
 - one independent actor and optimizer per agent, without parameter sharing;
 - a centralized external V supplied by the Manager's recurrent value head;
 - GAE computed from one shared team reward;
-- one independent intrinsic critic per worker, with goal-conditioned GAE;
-- randomized sequential actor updates;
-- a multiplicative factor that carries importance ratios from workers already
-  updated in the current sequence;
+- each worker's LSTM has an action head and an intrinsic value head;
+- configurable worker updates: `worker_update_mode: sequential` uses a
+  multiplicative factor carrying updated predecessors' importance ratios;
+  `worker_update_mode: synchronous` gives every worker factor=1 and updates
+  its independent actor from the same rollout policy;
 - PPO-clipped actor objectives with entropy regularization;
 - multiple actor and critic epochs, Huber value loss, value clipping, and
   gradient clipping.
@@ -29,21 +30,21 @@ FeUdal-specific behavior retained here:
   independently for each environment by terminal masks during training;
 - each worker uses local observation encoding followed by FiLM goal modulation;
 - the shared Manager value head and external GAE use environment reward;
-- intrinsic reward is one value per completed manager goal segment:
-  `cosine(z_segment_end - z_segment_start, segment_start_goal)`, using each
-  worker's pre-FiLM `state_encoder`. It is written to the segment's final valid
-  transition before optimizer updates, then intrinsic GAE propagates it to the
-  earlier actions. Zero displacement, already-dead workers, and transitions
-  into death receive zero intrinsic reward;
-- each intrinsic critic takes global state, its worker's local observation,
-  its held goal, and remaining goal steps divided by `manager_c_steps`. It has
-  two 128-unit layers and its own Adam optimizer, without actor parameter sharing;
+- intrinsic reward is `cosine(z_next - z_t, action_time_goal)`, using each
+  worker's pre-FiLM `state_encoder`. Rewards are computed without gradients and
+  stored before optimizer updates. Zero displacement, already-dead workers, and
+  transitions into death receive zero intrinsic reward;
+- each worker's intrinsic value head uses its goal-conditioned LSTM output;
+  value loss and policy loss jointly update that worker's LSTM with one Adam
+  optimizer. The value head predicts unweighted intrinsic return;
 - intrinsic GAE ends when the goal expires, the worker dies, or the episode ends.
   It bootstraps within unfinished goal segments, including rollout boundaries;
 - worker `i` uses `normalize(A_ext + intrinsic_coef * A_int[..., i])`, with
-  normalization over its alive samples. The entire mixed advantage is multiplied
-  by `factor` and the PPO-clipped current-worker ratio surrogate. The HAA2C
-  `factor` itself is not clipped. `worker_ratio_clip` defaults to 0.2;
+  normalization over its alive samples. The normalized advantage is multiplied
+  by `factor` and the PPO-clipped current-worker ratio surrogate. In synchronous
+  mode `factor` stays 1, so updating one worker does not change another's
+  objective. In sequential mode the HAA2C `factor` is not clipped.
+  `worker_ratio_clip` defaults to 0.2;
   `intrinsic_coef` controls the intrinsic actor contribution;
 - the Manager retains its external n-step return, advantage, latent displacement
   cosine objective, and segment-start value loss. Segment replay now processes
@@ -65,15 +66,10 @@ FeUdal-specific behavior retained here:
   `last_per_agent_ratio_clip_fraction` records the active-sample fraction whose
   current-worker PPO ratio was outside the clip interval in the final actor epoch.
 
-There is no separate worker external critic or critic optimizer. Checkpoints
-save the Manager, workers, individual intrinsic critics, and their optimizers. Older checkpoints can still
-load those unchanged parameter layouts; their legacy `critic` and
-`critic_optimizer` entries are ignored. Resumed runs use the new per-step
-Manager recurrence, so their behavior differs from the previous segment-only
-recurrence.
-
-Checkpoints without intrinsic critics retain the newly initialized intrinsic
-critics and emit a warning; they need training on intrinsic returns after loading.
+There is no separate worker external or intrinsic critic. Checkpoints save the
+Manager, dual-head workers, and their optimizers. Older checkpoints load the
+worker policy weights, initialize the new intrinsic value heads, and reset the
+worker optimizer states with a warning. Their legacy critic fields are ignored.
 The worker objective is a hybrid with individual goals; the original shared-reward
 HAA2C guarantees do not automatically apply.
 

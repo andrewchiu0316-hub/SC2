@@ -14,6 +14,28 @@ def _snapshot(env):
     return observations, global_state, available_actions
 
 
+def _padded_env_info(task_infos, task_count):
+    info = {
+        key: max(task[key] for task in task_infos)
+        for key in ("n_agents", "n_actions", "obs_shape", "state_shape", "episode_limit")
+    }
+    info["state_shape"] += task_count
+    return info
+
+
+def _pad_task_snapshot(snapshot, info, task_id, task_count):
+    obs, state, available = snapshot
+    padded_obs = np.zeros((info["n_agents"], info["obs_shape"]), dtype=np.float32)
+    padded_obs[:obs.shape[0], :obs.shape[1]] = obs
+    padded_state = np.zeros(info["state_shape"], dtype=np.float32)
+    padded_state[:state.size] = state
+    padded_state[-task_count + task_id] = 1.0
+    padded_available = np.zeros((info["n_agents"], info["n_actions"]), dtype=np.bool_)
+    padded_available[:available.shape[0], :available.shape[1]] = available
+    padded_available[available.shape[0]:, 0] = True
+    return padded_obs, padded_state, padded_available
+
+
 def _restart_and_reset(env, env_factory, env_kwargs):
     """Replace a broken SC2 controller and return a ready-to-step environment."""
     try:
@@ -24,6 +46,11 @@ def _restart_and_reset(env, env_factory, env_kwargs):
     for attempt in range(3):
         candidate = None
         try:
+            print(
+                f"[SMAC worker] restarting {env_kwargs.get('map_name', 'SC2')} "
+                f"(attempt {attempt + 1}/3)",
+                flush=True,
+            )
             candidate = env_factory(**env_kwargs)
             candidate.reset()
             return candidate
@@ -41,27 +68,50 @@ def _restart_and_reset(env, env_factory, env_kwargs):
 
 def _is_ended_controller_error(error: Exception) -> bool:
     """Recognize transient SC2 end/restart failures safe to recover per worker."""
-    message = str(error)
-    return (
-        "Status.ended" in message
-        # SMAC can catch Status.ended itself, then fail while recreating its
-        # temporary SC2 map.  The final raised exception is RequestError, so
-        # the original ProtocolError is only visible in its exception chain.
-        or "InvalidMapData" in message
-        or "TempLaunchMap" in message
-        or (
-        error.__class__.__name__ == "ProtocolError" and "actions" in message
+    # SMAC catches the original Status.ended error and tries full_restart().
+    # If that launch fails, the outer exception can instead be ConnectError;
+    # the original protocol error survives only in the exception chain.
+    pending = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        message = str(current)
+        if (
+            "Status.ended" in message
+            or "InvalidMapData" in message
+            or "TempLaunchMap" in message
+            or (current.__class__.__name__ == "ProtocolError" and "actions" in message)
+        ):
+            return True
+        pending.extend(
+            nested for nested in (current.__cause__, current.__context__)
+            if nested is not None
         )
-    )
+    return False
 
 
-def _worker(remote, parent_remote, env_kwargs):
+def _serialize_sc2_launch(env_factory, launch_lock):
+    """Serialize SC2 game creation, including SMAC's internal full_restart()."""
+
+    class SerializedLaunchEnv(env_factory):
+        def _launch(self):
+            with launch_lock:
+                return super()._launch()
+
+    return SerializedLaunchEnv
+
+
+def _worker(remote, parent_remote, env_kwargs, launch_lock):
     parent_remote.close()
     env = None
     try:
-        from smac.env import StarCraft2Env
+        from scripts.smac_feudal.spawn_env import TrainingSC2Env
 
-        env = StarCraft2Env(**env_kwargs)
+        env_factory = _serialize_sc2_launch(TrainingSC2Env, launch_lock)
+        env = env_factory(**env_kwargs)
         while True:
             command, payload = remote.recv()
             if command == "get_env_info":
@@ -70,18 +120,21 @@ def _worker(remote, parent_remote, env_kwargs):
                 last_error = None
                 for attempt in range(3):
                     try:
+                        if env is None:
+                            env = env_factory(**env_kwargs)
                         env.reset()
                         last_error = None
                         break
                     except Exception:
                         last_error = traceback.format_exc()
-                        try:
-                            env.close()
-                        except Exception:
-                            pass
+                        if env is not None:
+                            try:
+                                env.close()
+                            except Exception:
+                                pass
+                        env = None
                         if attempt < 2:
                             time.sleep(2 ** attempt)
-                            env = StarCraft2Env(**env_kwargs)
                 if last_error is not None:
                     raise RuntimeError(
                         "SC2 failed to start after 3 attempts:\n" + last_error
@@ -97,7 +150,7 @@ def _worker(remote, parent_remote, env_kwargs):
                     # SMAC occasionally reports an ended controller before it
                     # reports ``terminated=True``. Treat it as a zero-reward
                     # terminal transition and restart only this worker.
-                    env = _restart_and_reset(env, StarCraft2Env, env_kwargs)
+                    env = _restart_and_reset(env, env_factory, env_kwargs)
                     info = {
                         "battle_won": False,
                         "dead_enemies": 0,
@@ -138,18 +191,25 @@ class SubprocSMACVecEnv:
         if startup_batch_size < 1:
             raise ValueError("startup_batch_size must be at least one")
         context = mp.get_context("spawn")
+        # SC2 writes every launched game's map to the same TempLaunchMap.SC2Map
+        # on Windows. Protect all launch paths, including automatic restarts.
+        launch_lock = context.Lock()
         pipes = [context.Pipe() for _ in env_kwargs]
         self.remotes = [pair[0] for pair in pipes]
         worker_remotes = [pair[1] for pair in pipes]
         self.processes = []
         self.startup_batch_size = int(startup_batch_size)
         self.closed = False
+        self.task_maps = None
+        self.task_ids = None
+        self.task_infos = None
+        self.padded_info = None
         for remote, worker_remote, kwargs in zip(
             self.remotes, worker_remotes, env_kwargs
         ):
             process = context.Process(
                 target=_worker,
-                args=(worker_remote, remote, kwargs),
+                args=(worker_remote, remote, kwargs, launch_lock),
                 daemon=True,
             )
             process.start()
@@ -163,8 +223,33 @@ class SubprocSMACVecEnv:
         return payload
 
     def get_env_info(self):
+        if self.padded_info is not None:
+            return self.padded_info
         self.remotes[0].send(("get_env_info", None))
         return self._receive(self.remotes[0])
+
+    def configure_tasks(self, maps: list[str], initial_maps: list[str]):
+        """Pad heterogeneous maps while keeping each SC2 process on one map."""
+        if len(set(maps)) != len(maps) or len(maps) < 2:
+            raise ValueError("Multi-task maps must contain at least two unique names")
+        if len(initial_maps) != len(self.remotes) or set(initial_maps) != set(maps):
+            raise ValueError("Each task must have an initial environment slot")
+        for remote in self.remotes:
+            remote.send(("get_env_info", None))
+        slot_infos = [self._receive(remote) for remote in self.remotes]
+        self.task_maps = list(maps)
+        self.task_ids = [maps.index(name) for name in initial_maps]
+        self.task_infos = {
+            name: slot_infos[initial_maps.index(name)] for name in maps
+        }
+        self.padded_info = _padded_env_info(tuple(self.task_infos.values()), len(maps))
+
+    def _pad_snapshot(self, index, snapshot):
+        if self.padded_info is None:
+            return snapshot
+        return _pad_task_snapshot(
+            snapshot, self.padded_info, self.task_ids[index], len(self.task_maps)
+        )
 
     def reset(self):
         snapshots = []
@@ -173,21 +258,35 @@ class SubprocSMACVecEnv:
             for remote in batch:
                 remote.send(("reset", None))
             snapshots.extend(self._receive(remote) for remote in batch)
-        return self._stack(snapshots)
+        return self._stack([
+            self._pad_snapshot(index, snapshot)
+            for index, snapshot in enumerate(snapshots)
+        ])
 
     def reset_at(self, indices):
         indices = list(indices)
         for index in indices:
             self.remotes[index].send(("reset", None))
         return {
-            index: self._receive(self.remotes[index]) for index in indices
+            index: self._pad_snapshot(index, self._receive(self.remotes[index]))
+            for index in indices
         }
 
     def step(self, actions):
-        for remote, env_actions in zip(self.remotes, actions):
+        for index, (remote, env_actions) in enumerate(zip(self.remotes, actions)):
+            if self.task_maps is not None:
+                task_info = self.task_infos[self.task_maps[self.task_ids[index]]]
+                env_actions = env_actions[: task_info["n_agents"]]
             remote.send(("step", env_actions.tolist()))
         results = [self._receive(remote) for remote in self.remotes]
         rewards, dones, infos, observations, states, available = zip(*results)
+        snapshots = [
+            self._pad_snapshot(index, (obs, state, actions))
+            for index, (obs, state, actions) in enumerate(
+                zip(observations, states, available)
+            )
+        ]
+        observations, states, available = zip(*snapshots)
         return (
             np.asarray(rewards, dtype=np.float32),
             np.asarray(dones, dtype=np.bool_),

@@ -90,3 +90,52 @@ C:\Users\P\Desktop\SC2\.venv-smac\Scripts\python.exe .\plot_run.py --run 8m_vali
 
 開啟終端顯示的網址（通常是 `http://localhost:6006`）。Scalars 的前四個項目依序為
 Episode return、最近 100 局勝率、擊殺敵人數、我軍剩餘單位數；其後還有回合步數與訓練 loss。
+
+## MAPPO 基線
+
+MAPPO 使用 [marlbenchmark/on-policy](https://github.com/marlbenchmark/on-policy)
+的官方網路與 PPO 更新。從專案根目錄下載依賴並切到已驗證的版本：
+
+```powershell
+git clone https://github.com/marlbenchmark/on-policy.git vendor/mappo
+git -C vendor/mappo checkout de66d7a
+.\.venv-smac\Scripts\python.exe .\scripts\smac_feudal\train.py --algorithm mappo --map 3s5z --n-rollout-threads 3 --total-steps 3000000 --fresh
+```
+
+## 雙方策略對戰
+
+`duel.py` 載入兩個 checkpoint，讓兩個 SC2 玩家各自由一套策略控制。
+支援 `8m`、`3s5z`、`1c3s5z` 的 SMAC-Hard v1 多人地圖。
+目前採用多人地圖的出生配置。每個 seed 跑兩局，A、B 交換玩家位置，
+平手包含超時。這是固定權重的評估模式。
+
+在專案根目錄執行：
+
+```powershell
+# 若還沒有多人地圖，只需下載一次。
+git clone https://github.com/devindeng94/smac-hard.git vendor/smac-hard
+
+.\.venv-smac\Scripts\python.exe .\scripts\smac_feudal\duel.py --map 8m --left "A.pt" --right "B.pt" --pairs 5 --csv duel_8m.csv
+```
+
+預設從 checkpoint 所屬 run 的 `config.json` 判斷演算法。
+搬出 run 資料夾的 MT checkpoint 會依 `task_maps` 辨識。
+也可用 `--left-algorithm` 和 `--right-algorithm` 指定
+`feudal_haa2c`、`feudal_haa2cmt`、`feudal_haa2c_test` 或 `haa2c`。
+對戰地圖必須在 MT checkpoint 的訓練地圖中。CSV 請使用新的檔名。
+
+## 6. 控制 checkpoint 磁碟用量
+
+`training_config.yaml` 的 `checkpoint_every` 決定儲存頻率，
+`checkpoint_keep_last: 2` 讓每個 run（獨立 replica 各自）只保留最近兩個
+`episode_*.pt`；`best_win_rate.pt` 和 `final.pt` 不受影響。新的定期 checkpoint
+寫入成功後才清理更舊的檔案。
+
+舊 run 不會自動清理。先停止該 run 的訓練，再預覽可釋出的空間：
+
+```powershell
+.\.venv-smac\Scripts\python.exe .\scripts\smac_feudal\prune_checkpoints.py .\runs\20261004_040250_feudal_haa2cmt
+```
+
+確認要刪除舊的定期 checkpoint 時，在命令最後加 `--apply`。
+可以一次列出多個 run 路徑；工具只比對定期 `episode_*.pt` 檔名。

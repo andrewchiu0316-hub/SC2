@@ -38,6 +38,7 @@ class SharedManagerValueTests(unittest.TestCase):
             critic_epoch=2,
             intrinsic_critic_epoch=2,
             fixed_order=True,
+            worker_update_mode="sequential",
         )
         config.update(overrides)
         with patch(
@@ -296,17 +297,7 @@ class SharedManagerValueTests(unittest.TestCase):
             torch.testing.assert_close(value, restored.manager.state_dict()[name])
         for name, value in agent.workers.state_dict().items():
             torch.testing.assert_close(value, restored.workers.state_dict()[name])
-        for name, value in agent.intrinsic_critics.state_dict().items():
-            torch.testing.assert_close(value, restored.intrinsic_critics.state_dict()[name])
-        for original, loaded in zip(
-            agent.intrinsic_critic_optimizers, restored.intrinsic_critic_optimizers
-        ):
-            original_states = original.state_dict()["state"]
-            loaded_states = loaded.state_dict()["state"]
-            self.assertEqual(original_states.keys(), loaded_states.keys())
-            for parameter_id, state in original_states.items():
-                for key, value in state.items():
-                    torch.testing.assert_close(value, loaded_states[parameter_id][key])
+        self.assertNotIn("intrinsic_critics", checkpoint)
         self.assertEqual(restored.worker_update_count, agent.worker_update_count)
         self.assertEqual(restored.manager_update_count, agent.manager_update_count)
         self.assertEqual(len(restored.manager_optimizer.state), len(agent.manager_optimizer.state))
@@ -345,7 +336,7 @@ class SharedManagerValueTests(unittest.TestCase):
         torch.testing.assert_close(compute.call_args_list[1].args[3], expected_intrinsic)
         self.assert_hidden_equal(agent.manager_hidden, live_hidden)
 
-    def test_segment_intrinsic_reward_uses_encoded_displacement_and_masks_death(self):
+    def test_intrinsic_reward_uses_encoded_displacement_and_masks_death(self):
         agent = self.agent(worker_hidden_dim=5)
         # Worker 1 reverses the first observation coordinate in latent space.
         agent.workers[0].state_encoder = torch.nn.Identity()
@@ -365,20 +356,16 @@ class SharedManagerValueTests(unittest.TestCase):
         next_alive = torch.ones(4, 2)
         alive[2, 0] = 0.0
         next_alive[2, 1] = 0.0
-        rewards, valid = agent._compute_intrinsic_rewards(
-            obs, next_obs, goals, alive, next_alive
-        )
+        rewards = agent._compute_intrinsic_rewards(obs, next_obs, goals, alive, next_alive)
         torch.testing.assert_close(
             rewards, torch.tensor([[1., -1.], [0., 0.], [0., 0.], [1., -1.]])
-        )
-        torch.testing.assert_close(
-            valid, torch.tensor([[True, True], [True, False], [False, False], [True, True]])
         )
         self.assertFalse(rewards.requires_grad)
         self.assertIsNone(encoder.weight.grad)
 
     def test_intrinsic_boundary_masks_and_bootstrap(self):
         agent = self.agent()
+        agent._init_parallel_state(3)
         obs, states, alive, _ = self.snapshot(3)
         cache = {
             "obs": torch.from_numpy(obs),
@@ -397,10 +384,9 @@ class SharedManagerValueTests(unittest.TestCase):
         )
         self.assertEqual(transition["intrinsic_reward"][1, 0].item(), 0.0)
         with torch.no_grad():
-            expected = agent.intrinsic_critics[1](
-                torch.from_numpy(next_states[1]), torch.from_numpy(next_obs[1, 1]),
-                cache["goal"][1, 1], torch.tensor(1 / agent.manager_c_steps),
-            )
+            expected = agent._intrinsic_values(
+                torch.from_numpy(next_obs), cache["goal"], agent.parallel_worker_hidden
+            )[1, 1]
         bootstrap = transition["next_intrinsic_value"]
         torch.testing.assert_close(bootstrap[1, 1], expected)
         self.assertEqual(bootstrap[transition["intrinsic_done"] > 0].abs().sum().item(), 0.0)
@@ -430,7 +416,7 @@ class SharedManagerValueTests(unittest.TestCase):
         agent.sample_actions_batch(*snapshot)
         action_goals = agent._parallel_step_cache["goal"].clone()
         next_snapshot = self.snapshot()
-        expected, expected_valid = agent._compute_intrinsic_rewards(
+        expected = agent._compute_intrinsic_rewards(
             torch.from_numpy(snapshot[0]), torch.from_numpy(next_snapshot[0]),
             action_goals, torch.from_numpy(snapshot[2]), torch.from_numpy(next_snapshot[2]),
         )
@@ -446,9 +432,6 @@ class SharedManagerValueTests(unittest.TestCase):
             self.store_batch(agent, next_snapshot)
         stored = agent.worker_buffer[-1]
         torch.testing.assert_close(stored["intrinsic_reward"], expected)
-        torch.testing.assert_close(
-            stored["intrinsic_reward_valid"], expected_valid.float()
-        )
         torch.testing.assert_close(stored["goal"], action_goals)
         self.assertFalse(stored["intrinsic_reward"].requires_grad)
         self.assertTrue((stored["intrinsic_done"] == 1).all())
@@ -458,104 +441,42 @@ class SharedManagerValueTests(unittest.TestCase):
             agent._compute_intrinsic_rewards(
                 torch.from_numpy(snapshot[0]), torch.from_numpy(next_snapshot[0]),
                 action_goals, torch.from_numpy(snapshot[2]), torch.from_numpy(next_snapshot[2]),
-            )[0],
+            ),
         ))
 
-    def test_segment_intrinsic_reward_is_written_once_at_goal_boundary(self):
-        agent = self.agent(worker_hidden_dim=5, manager_c_steps=3, worker_update_steps=100)
-        agent.workers[0].state_encoder = torch.nn.Identity()
-        agent.workers[1].state_encoder = torch.nn.Identity()
-        observations = np.zeros((1, 2, 5), dtype=np.float32)
-        states = np.zeros((1, 7), dtype=np.float32)
-        alive = np.ones((1, 2), dtype=np.float32)
-        available = np.ones((1, 2, 4), dtype=np.bool_)
-        goal = torch.zeros((1, 2, 5), device=agent.device)
-        goal[..., 0] = 1.0
-
-        for step in range(3):
-            agent.sample_actions_batch(observations, states, alive, available)
-            agent._parallel_step_cache["goal"] = goal.clone()
-            agent.parallel_current_goal = goal.clone()
-            if step == 0:
-                agent.parallel_segments[0]["goal"] = goal[0].clone()
-            next_observations = np.zeros_like(observations)
-            next_observations[..., 0] = step + 1.0
-            agent.store_transition_batch(
-                [0.0], [False], next_global_states=states,
-                next_local_states=next_observations, next_alive_masks=alive,
-            )
-            observations = next_observations
-
-        rewards = torch.stack(
-            [transition["intrinsic_reward"] for transition in agent.worker_buffer]
-        )
-        valid = torch.stack(
-            [transition["intrinsic_reward_valid"] for transition in agent.worker_buffer]
-        )
-        torch.testing.assert_close(rewards[:2], torch.zeros_like(rewards[:2]))
-        torch.testing.assert_close(rewards[2], torch.ones_like(rewards[2]))
-        torch.testing.assert_close(valid[:2], torch.zeros_like(valid[:2]))
-        torch.testing.assert_close(valid[2], torch.ones_like(valid[2]))
-
-    def test_single_simultaneous_goal_and_worker_boundary_keeps_segment_reward(self):
-        agent = self.agent(worker_hidden_dim=5, manager_c_steps=2, worker_update_steps=2)
-        agent.workers[0].state_encoder = torch.nn.Identity()
-        agent.workers[1].state_encoder = torch.nn.Identity()
-        observations = np.zeros((1, 2, 5), dtype=np.float32)
-        states = np.zeros((1, 7), dtype=np.float32)
-        alive = np.ones((1, 2), dtype=np.float32)
-        available = np.ones((1, 2, 4), dtype=np.bool_)
-        goal = torch.zeros((2, 5), device=agent.device)
-        goal[:, 0] = 1.0
-
-        self.single_step(agent, (observations, states, alive, available))
-        agent.current_goal = goal.clone()
-        agent._last_step_cache["goal"] = goal.clone()
-        observations[..., 0] = 1.0
-        self.single_step(agent, (observations, states, alive, available), reward=0.0)
-        observations[..., 0] = 2.0
-        captured_rewards = []
-
-        def capture_train(**_kwargs):
-            captured_rewards.append(agent.worker_buffer[-1]["intrinsic_reward"].clone())
-            return 0.0
-
-        with patch.object(agent, "train", side_effect=capture_train):
-            self.single_step(agent, (observations, states, alive, available), reward=0.0)
-        self.assertEqual(len(captured_rewards), 1)
-        torch.testing.assert_close(captured_rewards[0], torch.ones(2))
-
-    def test_intrinsic_critics_are_independent_and_cannot_update_actors(self):
-        agent = self.agent(use_clipped_value_loss=False)
-        states = torch.randn(3, 2, 7, requires_grad=True)
+    def test_intrinsic_value_head_trains_shared_lstm_for_active_worker_only(self):
+        agent = self.agent(use_clipped_value_loss=False, entropy_coef=0.0)
+        agent._init_parallel_state(2)
         observations = torch.randn(3, 2, 2, 5, requires_grad=True)
         goals = torch.randn(3, 2, 2, agent.goal_dim, requires_grad=True)
-        remaining = torch.full((3, 2), 2)
         old_values = torch.zeros(3, 2, 2, requires_grad=True)
-        returns = torch.ones(3, 2, 2, requires_grad=True)
+        returns = torch.full((3, 2, 2), 10.0, requires_grad=True)
         alive = torch.ones(3, 2, 2)
         alive[..., 1] = 0.0
-        before = [copy.deepcopy(critic.state_dict()) for critic in agent.intrinsic_critics]
-        agent._train_intrinsic_critics(
-            states, observations, goals, remaining, old_values, returns, alive
+        before = [copy.deepcopy(worker.state_dict()) for worker in agent.workers]
+        agent._train_workers_parallel(
+            observations, goals, torch.zeros(3, 2, 2, dtype=torch.long),
+            torch.ones(3, 2, 2, 4, dtype=torch.bool),
+            torch.zeros(3, 2, 2), torch.zeros(3, 2), torch.zeros(3, 2, 2),
+            alive, torch.zeros(3, 2), old_values, returns,
         )
-        self.assertTrue(any(
-            not torch.equal(value, agent.intrinsic_critics[0].state_dict()[name])
-            for name, value in before[0].items()
-        ))
+        for name in ("rnn.weight_ih_l0", "intrinsic_value_head.weight"):
+            self.assertFalse(torch.equal(
+                before[0][name], agent.workers[0].state_dict()[name]
+            ))
         for name, value in before[1].items():
-            torch.testing.assert_close(value, agent.intrinsic_critics[1].state_dict()[name])
-        for tensor in (states, observations, goals, old_values, returns):
+            torch.testing.assert_close(value, agent.workers[1].state_dict()[name])
+        for tensor in (observations, goals, old_values, returns):
             self.assertIsNone(tensor.grad)
-        self.assertTrue(all(parameter.grad is None for parameter in agent.workers.parameters()))
         self.assertTrue(all(parameter.grad is None for parameter in agent.manager.parameters()))
         self.assertEqual(agent.last_per_agent_intrinsic_critic_loss[1], 0.0)
 
     def test_mixed_advantage_and_factor_match_analytic_policy_gradient(self):
         # A Bernoulli toy policy has an analytic log-probability derivative.
-        # Compare complete sequential updates, including the second actor epoch.
-        for parallel in (False, True):
-            with self.subTest(parallel=parallel):
+        # Compare both update modes, including the second actor epoch.
+        for parallel, mode in ((False, "sequential"), (True, "sequential"),
+                               (False, "synchronous"), (True, "synchronous")):
+            with self.subTest(parallel=parallel, mode=mode):
                 # Keep this existing factor test unclipped; clipping has its
                 # own direct analytic test below.
                 agent = self.agent(
@@ -563,6 +484,7 @@ class SharedManagerValueTests(unittest.TestCase):
                     worker_ratio_clip=0.999999,
                     entropy_coef=0.0,
                     max_grad_norm=1000.0,
+                    worker_update_mode=mode,
                 )
                 shape = (4, 2) if parallel else (4,)
                 count = math.prod(shape)
@@ -609,7 +531,8 @@ class SharedManagerValueTests(unittest.TestCase):
                             theta -= 0.05 * gradient
                         update_ratio = torch.exp(log_prob(theta, features[i]) - before_log)
                         update_ratio = torch.where(active > 0, update_ratio, 1.0)
-                        factor *= update_ratio
+                        if mode == "sequential":
+                            factor *= update_ratio
                         expected_parameters.append(theta)
                         expected_losses.append(loss.item())
                         expected_ratios.append(update_ratio[active > 0].mean().item())
@@ -699,6 +622,10 @@ class SharedManagerValueTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "worker_ratio_clip"):
                     self.agent(worker_ratio_clip=value)
 
+    def test_worker_update_mode_must_be_valid(self):
+        with self.assertRaisesRegex(ValueError, "worker_update_mode"):
+            self.agent(worker_update_mode="invalid")
+
     def test_zero_intrinsic_coefficient_recovers_external_advantage(self):
         agent = self.agent(intrinsic_coef=0.0)
         external = torch.tensor([1., 3., 100., 2.])
@@ -710,16 +637,20 @@ class SharedManagerValueTests(unittest.TestCase):
             result, (external - valid.mean()) / (valid.std(unbiased=False) + 1e-5)
         )
 
-    def test_legacy_checkpoint_keeps_initialized_intrinsic_critics_with_notice(self):
+    def test_legacy_checkpoint_initializes_new_worker_value_heads(self):
         checkpoint = copy.deepcopy(self.agent().save_model({}))
-        checkpoint.pop("intrinsic_critics")
-        checkpoint.pop("intrinsic_critic_optimizers")
+        checkpoint["workers"] = {
+            key: value for key, value in checkpoint["workers"].items()
+            if "intrinsic_value_head" not in key
+        }
+        checkpoint["intrinsic_critics"] = {}
         restored = self.agent()
-        initialized = copy.deepcopy(restored.intrinsic_critics.state_dict())
-        with self.assertWarnsRegex(RuntimeWarning, "no intrinsic critics"):
+        initialized = copy.deepcopy(restored.workers.state_dict())
+        with self.assertWarnsRegex(RuntimeWarning, "new value heads"):
             restored.load_model(checkpoint)
-        for name, value in initialized.items():
-            torch.testing.assert_close(value, restored.intrinsic_critics.state_dict()[name])
+        for name, value in restored.workers.state_dict().items():
+            expected = initialized[name] if "intrinsic_value_head" in name else checkpoint["workers"][name]
+            torch.testing.assert_close(value, expected)
 
     def test_single_and_parallel_intrinsic_transition_data_agree(self):
         single = self.agent(worker_update_steps=100)
@@ -739,7 +670,7 @@ class SharedManagerValueTests(unittest.TestCase):
                 )
                 for key in (
                     "intrinsic_reward", "old_intrinsic_value", "next_intrinsic_value",
-                    "intrinsic_reward_valid", "intrinsic_done", "goal_remaining",
+                    "intrinsic_done", "goal_remaining",
                 ):
                     torch.testing.assert_close(
                         single.worker_buffer[-1][key], parallel.worker_buffer[-1][key][0]
